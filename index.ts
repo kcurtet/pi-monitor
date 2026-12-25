@@ -8,18 +8,20 @@
  *
  * Expiry / process exit send one final notification. `monitor_stop` kills a
  * watch, `monitor_list` lists running watches.
+ *
+ * Layout: this file is the pi-facing glue (tool registration, spawning, timers,
+ * the `/monitors` command, the session hook). Logic that needs no pi runtime
+ * lives in ./src as pure modules covered by `node --test`.
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-const DEFAULT_TIMEOUT_MS = 10 * 60_000; // 10 min
-const MAX_TIMEOUT_MS = 60 * 60_000; // 1 h
-const FLUSH_INTERVAL_MS = 2_000; // batch events, notify at most every 2s
-const MAX_EVENTS_PER_NOTICE = 15;
-const MAX_LINE_LENGTH = 500;
-const MAX_PENDING = 200; // drop-oldest cap on buffered lines
+import { EventBuffer } from "./src/event-buffer.ts";
+import { exitReason, formatEventsNotice, formatFinalNotice, type NoticeStats } from "./src/notice.ts";
+import { DEFAULT_TIMEOUT_MS, FLUSH_INTERVAL_MS, MAX_TIMEOUT_MS } from "./src/policy.ts";
+import { createTaskIdAssigner } from "./src/task-id.ts";
 
 interface Watch {
 	id: string;
@@ -29,46 +31,21 @@ interface Watch {
 	child?: ChildProcess;
 	ws?: WebSocket;
 	timeoutId?: ReturnType<typeof setTimeout>;
-	pending: string[];
-	eventCount: number;
-	dropped: number;
+	events: EventBuffer;
 	closed: boolean;
 	flushTimer?: ReturnType<typeof setTimeout>;
 }
 
 let pi: ExtensionAPI;
 let watches = new Map<string, Watch>();
-let nextId = 1;
-
-function taskId(): string {
-	return `mon-${nextId++}`;
-}
-
-function truncateLine(line: string): string {
-	return line.length > MAX_LINE_LENGTH ? line.slice(0, MAX_LINE_LENGTH) + "…" : line;
-}
+const taskId = createTaskIdAssigner();
 
 /** Format and deliver a notification to the agent (triggers a turn when idle). */
 function notify(watch: Watch, lines: string[], isFinal: boolean, finalReason?: string): void {
-	const header = `[Monitor ${watch.id} — ${watch.description}]`;
-	let body: string;
-	if (lines.length > MAX_EVENTS_PER_NOTICE) {
-		const shown = lines.slice(0, MAX_EVENTS_PER_NOTICE).map(truncateLine).join("\n");
-		body = `${shown}\n… (+${lines.length - MAX_EVENTS_PER_NOTICE} more, total ${watch.eventCount} events${watch.dropped ? `, ${watch.dropped} dropped (overflow)` : ""})`;
-	} else {
-		body = lines.map(truncateLine).join("\n");
-	}
-	let content: string;
-	if (isFinal) {
-		const reason = finalReason ?? "source ended";
-		const ranFor = Math.round((Date.now() - watch.startedAt) / 1000);
-		content = `${header} Watch ended (${reason}) after ${ranFor}s. Total events: ${watch.eventCount}${watch.dropped ? ` (${watch.dropped} dropped)` : ""}. Last events:\n${body || "(no events)"}`;
-		if (finalReason === "timeout") {
-			content += `\nDeadline expired. Re-arm the watch (start a new Monitor with the same command) if you still need it.`;
-		}
-	} else {
-		content = `${header} ${lines.length} new event(s) (total ${watch.eventCount}):\n${body}\nKeep working on your current task; react to this only if the events require it.`;
-	}
+	const stats: NoticeStats = { eventCount: watch.events.eventCount, dropped: watch.events.dropped };
+	const content = isFinal
+		? formatFinalNotice(watch.id, watch.description, lines, stats, finalReason, watch.startedAt, Date.now())
+		: formatEventsNotice(watch.id, watch.description, lines, stats);
 	pi.sendMessage(
 		{
 			customType: "monitor-event",
@@ -85,9 +62,8 @@ function flush(watch: Watch): void {
 		clearTimeout(watch.flushTimer);
 		watch.flushTimer = undefined;
 	}
-	if (watch.closed || watch.pending.length === 0) return;
-	const lines = watch.pending;
-	watch.pending = [];
+	if (watch.closed || watch.events.pending.length === 0) return;
+	const lines = watch.events.drain();
 	notify(watch, lines, false);
 	scheduleFlush(watch);
 }
@@ -99,12 +75,7 @@ function scheduleFlush(watch: Watch): void {
 }
 
 function pushEvent(watch: Watch, line: string): void {
-	watch.eventCount++;
-	if (watch.pending.length >= MAX_PENDING) {
-		watch.pending.shift();
-		watch.dropped++;
-	}
-	watch.pending.push(line);
+	watch.events.push(line);
 	scheduleFlush(watch);
 }
 
@@ -113,9 +84,8 @@ function finalize(watch: Watch, reason: string): void {
 	watch.closed = true;
 	if (watch.timeoutId) clearTimeout(watch.timeoutId);
 	if (watch.flushTimer) clearTimeout(watch.flushTimer);
-	const lines = watch.pending;
-	watch.pending = [];
-	if (lines.length > 0 || watch.eventCount > 0 || reason !== "stopped") {
+	const lines = watch.events.drain();
+	if (lines.length > 0 || watch.events.eventCount > 0 || reason !== "stopped") {
 		notify(watch, lines, true, reason);
 	}
 	watches.delete(watch.id);
@@ -137,9 +107,7 @@ function startBashWatch(command: string, description: string, timeoutMs: number,
 		description,
 		kind: "bash",
 		startedAt: Date.now(),
-		pending: [],
-		eventCount: 0,
-		dropped: 0,
+		events: new EventBuffer(),
 		closed: false,
 	};
 	const child = spawn(command, { shell: true, stdio: ["ignore", "pipe", "pipe"] });
@@ -172,7 +140,7 @@ function startBashWatch(command: string, description: string, timeoutMs: number,
 	});
 	child.on("close", (code, signal) => {
 		if (stdoutBuf.trim()) pushEvent(watch, stdoutBuf.trim());
-		finalize(watch, code === 0 ? "exited cleanly" : `exited (${signal ?? `code ${code}`})`);
+		finalize(watch, exitReason(code, signal));
 	});
 	if (!persistent) {
 		watch.timeoutId = setTimeout(() => {
@@ -190,9 +158,7 @@ function startWsWatch(url: string, description: string, timeoutMs: number, persi
 		description,
 		kind: "ws",
 		startedAt: Date.now(),
-		pending: [],
-		eventCount: 0,
-		dropped: 0,
+		events: new EventBuffer(),
 		closed: false,
 	};
 	const ws = new WebSocket(url);
@@ -300,7 +266,7 @@ export default function monitorExtension(api: ExtensionAPI) {
 			}
 			killWatch(watch);
 			finalize(watch, "stopped");
-			return { content: [{ type: "text", text: `Monitor ${params.taskId} (${watch.description}) stopped. ${watch.eventCount} events total.` }], details: { stopped: params.taskId } };
+			return { content: [{ type: "text", text: `Monitor ${params.taskId} (${watch.description}) stopped. ${watch.events.eventCount} events total.` }], details: { stopped: params.taskId } };
 		},
 	});
 
@@ -319,7 +285,7 @@ export default function monitorExtension(api: ExtensionAPI) {
 				description: w.description,
 				kind: w.kind,
 				secondsRunning: Math.round((Date.now() - w.startedAt) / 1000),
-				events: w.eventCount,
+				events: w.events.eventCount,
 			}));
 			const text = list.map((w) => `- ${w.taskId} [${w.kind}] ${w.description} — ${w.events} events, running ${w.secondsRunning}s`).join("\n");
 			return { content: [{ type: "text", text }], details: { watches: list } };
@@ -334,7 +300,7 @@ export default function monitorExtension(api: ExtensionAPI) {
 				return;
 			}
 			for (const w of watches.values()) {
-				ctx.ui.notify(`${w.id} [${w.kind}] ${w.description} — ${w.eventCount} events, ${Math.round((Date.now() - w.startedAt) / 1000)}s`, "info");
+				ctx.ui.notify(`${w.id} [${w.kind}] ${w.description} — ${w.events.eventCount} events, ${Math.round((Date.now() - w.startedAt) / 1000)}s`, "info");
 			}
 		},
 	});

@@ -1,0 +1,21 @@
+{
+	"$comment": "Typecheck only (no emit). Resolves pi's packages against the active pi install instead of a node_modules in this repo: npx -y -p typescript tsc -p tsconfig.check.json. Bump the release path when pi is upgraded.",
+	"compilerOptions": {
+		"noEmit": true,
+		"target": "esnext",
+		"module": "esnext",
+		"moduleResolution": "bundler",
+		"allowImportingTsExtensions": true,
+		"strict": true,
+		"skipLibCheck": true,
+		"types": ["node"],
+		"typeRoots": ["/home/kx/.pi/agent/install/releases/1.12.0/node_modules/@types"],
+		"paths": {
+			"@earendil-works/pi-coding-agent": ["/home/kx/.pi/agent/install/releases/1.12.0/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"],
+			"@earendil-works/pi-ai": ["/home/kx/.pi/agent/install/releases/1.12.0/node_modules/@earendil-works/pi-ai/dist/index.d.ts"],
+			"@earendil-works/pi-tui": ["/home/kx/.pi/agent/install/releases/1.12.0/node_modules/@earendil-works/pi-tui/dist/index.d.ts"],
+			"typebox": ["/home/kx/.pi/agent/install/releases/1.12.0/node_modules/typebox/build/index.d.mts"]
+		}
+	},
+	"include": ["index.ts", "src/**/*.ts", "test/**/*.ts"]
+}
