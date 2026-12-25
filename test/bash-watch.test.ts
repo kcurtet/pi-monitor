@@ -1,0 +1,206 @@
+import assert from "node:assert/strict";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { after } from "node:test";
+
+import { createBashWatch, type BashWatch, type BashWatchOptions } from "../src/bash-watch.ts";
+import { groupAlive } from "../src/job.ts";
+import { renderNotice } from "../src/notice.ts";
+import { logPaths } from "../src/paths.ts";
+import { formatMonitorList, formatMonitorsLine, WatchRegistry, type WatchLike } from "../src/registry.ts";
+import type { Notice } from "../src/watch-core.ts";
+
+/**
+ * Real processes through the Node-only watch stack (spawn → log files → tail →
+ * batch → notice), the same one `index.ts` drives with `pi.sendMessage` as the
+ * only addition. Every process group created is recorded and killed (SIGKILL,
+ * by pgid only — never by name) on teardown.
+ */
+const pgids: number[] = [];
+const dirs: string[] = [];
+after(() => {
+	for (const pgid of pgids) {
+		try {
+			process.kill(-pgid, "SIGKILL");
+		} catch {
+			// already gone
+		}
+	}
+	for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+});
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor<T>(probe: () => T | undefined, what: string, timeoutMs = 10_000): Promise<T> {
+	const deadline = Date.now() + timeoutMs;
+	for (;;) {
+		const value = probe();
+		if (value !== undefined) return value;
+		if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+		await sleep(20);
+	}
+}
+
+interface Recorded extends Notice {
+	text: string;
+}
+
+interface Harness {
+	watch: BashWatch;
+	notices: Recorded[];
+	final(): Recorded | undefined;
+	registry: WatchRegistry<WatchLike>;
+	dir: string;
+}
+
+function start(command: string, overrides: Partial<BashWatchOptions> = {}): Harness {
+	const dir = mkdtempSync(join(tmpdir(), "pi-monitor-watch-"));
+	dirs.push(dir);
+	const notices: Recorded[] = [];
+	const registry = new WatchRegistry<WatchLike>();
+	const watch = createBashWatch({
+		id: "mon-1",
+		description: "desc",
+		command,
+		timeoutMs: 0,
+		logDirectory: dir,
+		pollMs: 25,
+		flushMs: 80,
+		deliver: (notice) => notices.push({ ...notice, text: renderNotice(notice.watch, notice.lines, notice.isFinal, notice.reason) }),
+		onEnded: (core) => registry.remove(core.id),
+		...overrides,
+	});
+	registry.add(watch);
+	if (watch.pgid) pgids.push(watch.pgid);
+	return {
+		watch,
+		notices,
+		registry,
+		dir,
+		final: () => notices.find((n) => n.isFinal),
+	};
+}
+
+const allLines = (notices: Recorded[]) => notices.flatMap((n) => n.lines);
+
+test("AC (b): 1000 lines printed quickly → every notice names the log path and the file holds all 1000 lines", { timeout: 20_000 }, async () => {
+	const h = start("seq 1 1000");
+	const final = await waitFor(() => h.final(), "the exit notice");
+	assert.match(final.reason!, /^exited/);
+	assert.ok(h.notices.length >= 1);
+	const logs = logPaths(h.dir, "mon-1");
+	assert.deepEqual(h.watch.logs, logs);
+	for (const n of h.notices) {
+		assert.ok(n.text.includes(`Full output: ${logs.stdout} (stderr: ${logs.stderr})`), `notice names the log paths:\n${n.text}`);
+	}
+	assert.ok(final.text.includes("Total events: 1000"), final.text);
+	const file = readFileSync(logs.stdout, "utf8").split("\n");
+	assert.equal(file.at(-1), "", "the file ends with a newline");
+	assert.deepEqual(file.slice(0, 1000).map(Number), Array.from({ length: 1000 }, (_, i) => i + 1), "all 1000 lines, in order");
+	assert.equal(readFileSync(logs.stderr, "utf8"), "");
+	assert.equal(h.registry.size, 0, "an exited watch is forgotten");
+});
+
+test("AC (c): stderr lines arrive tagged [stderr]; the stderr log itself is untagged", { timeout: 20_000 }, async () => {
+	const h = start("echo out; echo err >&2; echo err2 >&2");
+	const final = await waitFor(() => h.final(), "the exit notice");
+	const lines = allLines(h.notices);
+	assert.deepEqual(lines, ["out", "[stderr] err", "[stderr] err2"]);
+	assert.ok(final.text.includes("[stderr] err\n[stderr] err2"), final.text);
+	assert.equal(readFileSync(logPaths(h.dir, "mon-1").stderr, "utf8"), "err\nerr2\n");
+});
+
+test("AC (d): log file deleted while the command runs → tailing resumes from the start of the new file, no crash", { timeout: 20_000 }, async () => {
+	const h = start("echo line-1; sleep 0.6; echo line-2");
+	const logs = logPaths(h.dir, "mon-1");
+	await waitFor(() => h.notices.find((n) => n.lines.includes("line-1")), "the first notice");
+
+	unlinkSync(logs.stdout);
+	// The job keeps writing to the unlinked inode (its fd cannot follow the path);
+	// whatever appears at the path again is a new file and must be read from its start.
+	await sleep(150);
+	appendFileSync(logs.stdout, "new-1\nnew-2\n");
+
+	const final = await waitFor(() => h.final(), "the exit notice");
+	assert.match(final.reason!, /^exited/);
+	const lines = allLines(h.notices);
+	assert.ok(lines.includes("line-1"));
+	assert.ok(lines.includes("new-1") && lines.includes("new-2"), `the new file was tailed from offset 0: ${JSON.stringify(lines)}`);
+	assert.ok(!lines.includes("line-2"), "output written to the unlinked inode is gone with it (documented)");
+	assert.equal(readFileSync(logs.stdout, "utf8"), "new-1\nnew-2\n");
+	assert.ok(final.text.includes(`Full output: ${logs.stdout}`));
+});
+
+test("AC (e): a stopped watch is gone from the list and its process group is gone", { timeout: 20_000 }, async () => {
+	const h = start("sleep 600");
+	await sleep(150);
+	assert.equal(h.registry.get("mon-1"), h.watch, "listed while running");
+	const listed = h.registry.list().map((w) => w.core);
+	assert.equal(formatMonitorList(listed), "- mon-1 [bash] desc — 0 events, running 0s");
+	assert.match(formatMonitorsLine(h.watch.core), /^mon-1 \[bash\] desc — 0 events, \d+s$/);
+
+	h.watch.stop(); // what monitor_stop does
+	h.watch.core.finalize("stopped");
+
+	assert.equal(h.registry.get("mon-1"), undefined);
+	assert.equal(formatMonitorList(h.registry.list().map((w) => w.core)), "No running monitors.");
+	await waitFor(() => (groupAlive(h.watch.pgid) ? undefined : true), "the group to be gone", 2_000);
+	assert.throws(() => process.kill(-h.watch.pgid, 0), { code: "ESRCH" });
+	assert.equal(h.notices.length, 0, "a stop with no events sends no notice (v0.1 behaviour)");
+});
+
+test("stop: a background child (`sleep 600 &`) dies with the group, not only the shell", { timeout: 20_000 }, async () => {
+	const h = start("sleep 600 & sleep 600");
+	await sleep(200);
+	h.watch.stop();
+	h.watch.core.finalize("stopped");
+	await waitFor(() => (groupAlive(h.watch.pgid) ? undefined : true), "the group to be gone", 3_000);
+	assert.throws(() => process.kill(-h.watch.pgid, 0), { code: "ESRCH" });
+});
+
+test("deadline: the watch ends with the timeout notice (re-arm hint + log path) and the job group is killed", { timeout: 20_000 }, async () => {
+	const h = start("sleep 600", { timeoutMs: 300 });
+	const final = await waitFor(() => h.final(), "the timeout notice");
+	assert.equal(final.reason, "timeout");
+	assert.ok(final.text.includes("Deadline expired. Re-arm the watch"), final.text);
+	assert.ok(final.text.includes(`Full output: ${logPaths(h.dir, "mon-1").stdout}`));
+	await waitFor(() => (groupAlive(h.watch.pgid) ? undefined : true), "the group to be gone", 3_000);
+	assert.equal(h.registry.size, 0);
+});
+
+test("events are batched: lines within the flush interval share one notice; caps stay (15 shown, drop-oldest counted)", { timeout: 20_000 }, async () => {
+	const h = start("for i in $(seq 1 40); do echo line-$i; done; sleep 0.3; echo tail");
+	await waitFor(() => h.final(), "the exit notice");
+	const events = h.notices.filter((n) => !n.isFinal);
+	assert.ok(events.length >= 1 && events.length <= 2, `one batch, maybe a second for the tail: ${events.length}`);
+	const first = events[0];
+	assert.equal(first.lines.length, 40);
+	assert.equal(first.text.split("\n").filter((l) => l.startsWith("line-")).length, 15);
+	assert.ok(first.text.includes("… (+25 more, total 40 events)"), first.text);
+	const final = h.notices.find((n) => n.isFinal)!;
+	assert.deepEqual(final.lines, ["tail"]);
+});
+
+test("dispose (session shutdown): kills the group, no notice, watch forgotten", { timeout: 20_000 }, async () => {
+	const h = start("sleep 600");
+	await sleep(150);
+	h.watch.core.dispose();
+	h.watch.dispose(); // what session_shutdown does for a bash watch
+	h.registry.clear();
+	await waitFor(() => (groupAlive(h.watch.pgid) ? undefined : true), "the group to be gone", 3_000);
+	await sleep(150);
+	assert.equal(h.notices.length, 0);
+});
+
+test("spawn failure (log directory cannot be created) → [spawn error] event and an error notice, nothing left running", { timeout: 20_000 }, async () => {
+	const file = join(mkdtempSync(join(tmpdir(), "pi-monitor-watch-")), "not-a-dir");
+	dirs.push(join(file, ".."));
+	writeFileSync(file, "");
+	const h = start("sleep 600", { logDirectory: join(file, "pi-monitor") });
+	const final = await waitFor(() => h.final(), "the error notice");
+	assert.equal(final.reason, "error");
+	assert.deepEqual(final.lines.map((l) => l.replace(/: .*$/, "")), ["[spawn error] ENOTDIR"]);
+	assert.equal(h.watch.pgid, 0);
+	assert.equal(h.registry.size, 0);
+});
