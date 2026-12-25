@@ -24,3 +24,18 @@ Ruling: tests live in `test/*.test.ts`; Node 24's default `node --test` discover
 Ruling: the ticket's "drop-oldest with a dropped count" is the 200-line pending buffer; the 15-line per-notice cap keeps the *first* 15 lines and reports `+N more`. Both are characterized exactly as v0.1 does it.
 Ruling: smoke commands add `--no-session` (not in the prescribed command) so the runs leave no session file behind.
 Ruling: a `.gitignore` (`node_modules/`, npm/pnpm/yarn lockfiles) was added to enforce the no-dependency rule; no dependency was added.
+
+## Review (fresh-context, branch `hd/pi-monitor-t2` vs `aa1d9eb`)
+
+VERDICT: MERGE — 0 critical, 0 important, 5 minor. Evidence beyond the implementer's: differential run of v0.1 vs new glue under an identical fake `ExtensionAPI` → identical tool results / notifies / `sendMessage` payloads (14 / 1 / 5); tsconfig error injection (5 injected errors caught, exit 2, so `skipLibCheck`/`paths` hide nothing); every README smoke flag verified against pi 1.12.0 `cli.md`; AST string compare 107/107 v0.1 literals present.
+
+minor (deferred): M1 `tsconfig.check.json` hardcodes `/home/kx/...` paths while `README.md:33` describes them as `~/...` — add a README sentence ("edit the absolute paths for your machine") or a resolution strategy.
+minor (deferred): M2 `package.json` has no `"type": "module"`, so `node --test` prints 4 `MODULE_TYPELESS_PACKAGE_JSON` warnings (green but noisy) — document or silence it without touching the manifest pi loads.
+minor (deferred): M3 `test/policy.test.ts` pins the six constants (change detector, not behaviour) — stronger: assert the rendered tool-description / notice strings.
+minor (deferred): M4 `EventBuffer.pending` is a public mutable field read by the glue (`index.ts`) — a `size`/`isEmpty` getter; `src/notice.ts` keeps the unreachable `?? "source ended"` fallback (v0.1 parity).
+minor (deferred): M5 this ledger is tracked in the repo — intended (AGENTS.md: ledger in `.sdd/<feature>/progress.md`); confirmed, no action.
+
+Ruling: AC4 (`/reload` + `/monitors` in a live TUI) is deferred to the feature's final verification with Kevin — his live pi loads the package from `git:…/pi-monitor` (origin), so TUI parity can only be checked after a push. Headless evidence instead: implementer ran load + start→notice; orchestrator ran start→stop→list with a session trace (`monitor {"command":"sleep 300"}` → `monitor_stop {"taskId":"mon-1"}` → `monitor_list {}` → `No running monitors.`, exit 0, stderr empty).
+Ruling: M1–M4 are not fixed on this branch — each is a one-line README/encapsulation change, deferred to closeout (`creating-issues`) so the merged branch is exactly what was reviewed.
+
+Ticket #2: complete (commits 93b8989..556fe49, merge ef4d9aa on main; tests: `node --test` → 13/13 on main, `npx -y -p typescript tsc -p tsconfig.check.json` → exit 0, headless load smoke on main → `ok`).
