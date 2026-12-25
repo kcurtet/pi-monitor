@@ -1,0 +1,91 @@
+/**
+ * Job process management (Node only, no pi): spawn a command as the leader of
+ * its own process group with its output on disk, and signal the whole group.
+ *
+ * `detached: true` makes libuv call `setsid()` in the child before `exec`, so
+ * the shell is a session and group leader: its pgid equals its pid and every
+ * descendant it spawns inherits that pgid. `process.kill(-pgid, sig)` then
+ * reaches the whole tree (the same technique as pi's bash tool).
+ */
+
+import { spawn, type ChildProcess } from "node:child_process";
+import { closeSync, mkdirSync, openSync } from "node:fs";
+import { dirname } from "node:path";
+
+import type { LogPaths } from "./paths.ts";
+
+/** SIGKILL follows SIGTERM after this long (spec R2). */
+export const KILL_ESCALATE_MS = 5_000;
+
+export interface Job {
+	pid: number;
+	/** The process group to signal; equals `pid` because the job is spawned detached. */
+	pgid: number;
+	child: ChildProcess;
+	logs: LogPaths;
+}
+
+/**
+ * Runs `command` through the shell (`$SHELL -c` semantics of `shell: true`),
+ * stdin closed, stdout and stderr appended to two log files created on demand.
+ * The parent's copies of the file descriptors are closed right after the spawn;
+ * the child keeps its own.
+ */
+export function startJob(command: string, logs: LogPaths): Job {
+	mkdirSync(dirname(logs.stdout), { recursive: true });
+	const outFd = openSync(logs.stdout, "a");
+	const errFd = openSync(logs.stderr, "a");
+	try {
+		const child = spawn(command, {
+			shell: true,
+			detached: process.platform !== "win32",
+			stdio: ["ignore", outFd, errFd],
+		});
+		if (typeof child.pid !== "number") throw new Error("spawn returned no pid");
+		return { pid: child.pid, pgid: child.pid, child, logs };
+	} finally {
+		closeSync(outFd);
+		closeSync(errFd);
+	}
+}
+
+/** True when at least one process of the group still exists. */
+export function groupAlive(pgid: number): boolean {
+	try {
+		process.kill(-pgid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Sends `signal` to the whole group, falling back to the leader alone if the
+ * group signal fails (mirrors pi's `killProcessTree`). Returns false when
+ * nothing was signalled (already gone).
+ */
+export function signalGroup(pgid: number, signal: NodeJS.Signals): boolean {
+	try {
+		process.kill(-pgid, signal);
+		return true;
+	} catch {
+		try {
+			process.kill(pgid, signal);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+}
+
+/**
+ * SIGTERM the group, then SIGKILL whatever is left after `escalateMs`.
+ * Returns a function that cancels the escalation (call it only once the group
+ * is known to be gone).
+ */
+export function killJobGroup(pgid: number, escalateMs = KILL_ESCALATE_MS): () => void {
+	signalGroup(pgid, "SIGTERM");
+	const timer = setTimeout(() => signalGroup(pgid, "SIGKILL"), escalateMs);
+	timer.unref?.();
+	return () => clearTimeout(timer);
+}
