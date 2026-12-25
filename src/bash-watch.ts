@@ -48,9 +48,10 @@ export interface BashWatch {
 
 export function createBashWatch(options: BashWatchOptions): BashWatch {
 	const logs = logPaths(options.logDirectory ?? logDirectory(), options.id);
-	const tailOut = new FileTailer(logs.stdout, (line) => pushLine(line));
-	const tailErr = new FileTailer(logs.stderr, (line) => pushLine(`${STDERR_TAG} ${line}`));
-	const tailers = [tailOut, tailErr];
+	// Created after the spawn, from the offsets measured before it (see startJob).
+	let tailOut: FileTailer | undefined;
+	let tailErr: FileTailer | undefined;
+	const tailers = (): FileTailer[] => (tailOut && tailErr ? [tailOut, tailErr] : []);
 
 	function pushLine(line: string): void {
 		if (line.trim()) core.push(line);
@@ -58,14 +59,14 @@ export function createBashWatch(options: BashWatchOptions): BashWatch {
 
 	/** Read what is on disk right now (used before a notice that must be complete). */
 	function tailNow(): void {
-		for (const tailer of tailers) tailer.poll();
+		for (const tailer of tailers()) tailer.poll();
 	}
 
 	/** A last line without its newline (the writer is done) becomes an event too. */
 	function flushPartials(): void {
-		const out = tailOut.flushPartial();
+		const out = tailOut?.flushPartial();
 		if (out !== undefined) pushLine(out);
-		const err = tailErr.flushPartial();
+		const err = tailErr?.flushPartial();
 		if (err !== undefined) pushLine(`${STDERR_TAG} ${err}`);
 	}
 
@@ -77,7 +78,7 @@ export function createBashWatch(options: BashWatchOptions): BashWatch {
 		flushMs: options.flushMs,
 		deliver: options.deliver,
 		onEnded: (watch) => {
-			for (const tailer of tailers) tailer.stop();
+			for (const tailer of tailers()) tailer.stop();
 			options.onEnded?.(watch);
 		},
 	});
@@ -103,7 +104,7 @@ export function createBashWatch(options: BashWatchOptions): BashWatch {
 		},
 		dispose() {
 			core.dispose();
-			for (const tailer of tailers) tailer.stop();
+			for (const tailer of tailers()) tailer.stop();
 			if (!job) return;
 			cancelEscalation?.();
 			cancelEscalation = killJobGroup(job.pgid, options.escalateMs ?? KILL_ESCALATE_MS);
@@ -122,6 +123,8 @@ export function createBashWatch(options: BashWatchOptions): BashWatch {
 		return watch;
 	}
 
+	tailOut = new FileTailer(logs.stdout, (line) => pushLine(line), { startAt: job.offsets.stdout });
+	tailErr = new FileTailer(logs.stderr, (line) => pushLine(`${STDERR_TAG} ${line}`), { startAt: job.offsets.stderr });
 	job.child.once("error", (err) => {
 		core.push(`[spawn error] ${err.message}`);
 		core.finalize("error");
@@ -139,7 +142,7 @@ export function createBashWatch(options: BashWatchOptions): BashWatch {
 			cancelEscalation = undefined;
 		}
 	});
-	for (const tailer of tailers) tailer.start(options.pollMs ?? DEFAULT_POLL_MS);
+	for (const tailer of tailers()) tailer.start(options.pollMs ?? DEFAULT_POLL_MS);
 	core.armDeadline(options.timeoutMs, () => {
 		watch.stop();
 		core.finalize("timeout");

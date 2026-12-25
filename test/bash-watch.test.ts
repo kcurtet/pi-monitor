@@ -102,6 +102,20 @@ test("AC (b): 1000 lines printed quickly → every notice names the log path and
 	assert.equal(h.registry.size, 0, "an exited watch is forgotten");
 });
 
+test("earlier content in the log files (same id, previous session) is not replayed; only the job's own output is", { timeout: 20_000 }, async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-monitor-watch-"));
+	dirs.push(dir);
+	const logs = logPaths(dir, "mon-1");
+	writeFileSync(logs.stdout, "old-1\nold-2\n");
+	writeFileSync(logs.stderr, "old-err\n");
+	const h = start("echo new", { logDirectory: dir });
+	const final = await waitFor(() => h.final(), "the exit notice");
+	assert.deepEqual(allLines(h.notices), ["new"]);
+	assert.equal(readFileSync(logs.stdout, "utf8"), "old-1\nold-2\nnew\n", "appended, nothing deleted");
+	assert.equal(readFileSync(logs.stderr, "utf8"), "old-err\n");
+	assert.ok(final.text.includes(`Full output: ${logs.stdout}`));
+});
+
 test("AC (c): stderr lines arrive tagged [stderr]; the stderr log itself is untagged", { timeout: 20_000 }, async () => {
 	const h = start("echo out; echo err >&2; echo err2 >&2");
 	const final = await waitFor(() => h.final(), "the exit notice");

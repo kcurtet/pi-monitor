@@ -9,7 +9,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, fstatSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 
 import type { LogPaths } from "./paths.ts";
@@ -17,24 +17,34 @@ import type { LogPaths } from "./paths.ts";
 /** SIGKILL follows SIGTERM after this long (spec R2). */
 export const KILL_ESCALATE_MS = 5_000;
 
+/** Where each log file ended before the job was spawned: tailing starts here. */
+export interface LogOffsets {
+	stdout: number;
+	stderr: number;
+}
+
 export interface Job {
 	pid: number;
 	/** The process group to signal; equals `pid` because the job is spawned detached. */
 	pgid: number;
 	child: ChildProcess;
 	logs: LogPaths;
+	offsets: LogOffsets;
 }
 
 /**
  * Runs `command` through the shell (`$SHELL -c` semantics of `shell: true`),
  * stdin closed, stdout and stderr appended to two log files created on demand.
  * The parent's copies of the file descriptors are closed right after the spawn;
- * the child keeps its own.
+ * the child keeps its own. `offsets` tells a tailer where the job's output starts
+ * when the files already held earlier content (ids are reused across sessions).
  */
 export function startJob(command: string, logs: LogPaths): Job {
 	mkdirSync(dirname(logs.stdout), { recursive: true });
 	const outFd = openSync(logs.stdout, "a");
 	const errFd = openSync(logs.stderr, "a");
+	// Measured before the spawn, so nothing the job writes can slip in before it.
+	const offsets = { stdout: fstatSync(outFd).size, stderr: fstatSync(errFd).size };
 	try {
 		const child = spawn(command, {
 			shell: true,
@@ -42,7 +52,7 @@ export function startJob(command: string, logs: LogPaths): Job {
 			stdio: ["ignore", outFd, errFd],
 		});
 		if (typeof child.pid !== "number") throw new Error("spawn returned no pid");
-		return { pid: child.pid, pgid: child.pid, child, logs };
+		return { pid: child.pid, pgid: child.pid, child, logs, offsets };
 	} finally {
 		closeSync(outFd);
 		closeSync(errFd);

@@ -85,12 +85,18 @@ export class FileTailer {
 
 		const length = Math.min(size - this.offset, MAX_BYTES_PER_POLL);
 		const buffer = Buffer.alloc(length);
-		const fd = openSync(this.path, "r");
 		let read: number;
 		try {
-			read = readSync(fd, buffer, 0, length, this.offset);
-		} finally {
-			closeSync(fd);
+			const fd = openSync(this.path, "r");
+			try {
+				read = readSync(fd, buffer, 0, length, this.offset);
+			} finally {
+				closeSync(fd);
+			}
+		} catch {
+			// Gone (or unreadable) between stat and read: treat as lost, never throw from a poll.
+			this.restart();
+			return;
 		}
 		this.offset += read;
 		this.emit(this.decoder.write(buffer.subarray(0, read)));

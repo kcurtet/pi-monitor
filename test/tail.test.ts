@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { afterEach } from "node:test";
@@ -120,4 +120,19 @@ test("FileTailer: start() polls on an interval and stop() halts it", async () =>
 	await new Promise((r) => setTimeout(r, 60));
 	tailer.stop();
 	assert.deepEqual(lines, ["tick"]);
+});
+
+test("FileTailer: a poll never throws when the path becomes a directory or is unreadable", () => {
+	const path = scratchFile();
+	writeFileSync(path, "ok\n");
+	const { tailer, lines } = tail(path, 0);
+	tailer.poll();
+	assert.deepEqual(lines, ["ok"]);
+	unlinkSync(path);
+	mkdirSync(path);
+	assert.doesNotThrow(() => tailer.poll());
+	rmdirSync(path);
+	writeFileSync(path, "back\n");
+	tailer.poll();
+	assert.deepEqual(lines, ["ok", "back"], "reappearance is read from 0");
 });
