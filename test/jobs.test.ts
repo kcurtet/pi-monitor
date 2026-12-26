@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { feedLine, notBlocked } from "../src/blocked.ts";
 import { JobRegistry, type JobRecord, watchEndReason } from "../src/jobs.ts";
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, resolveWatchPolicy } from "../src/policy.ts";
 import { logPaths } from "../src/paths.ts";
@@ -22,6 +23,7 @@ function record(id: string, overrides: Partial<JobRecord> = {}): JobRecord {
 		endedAt: undefined,
 		logs: logPaths("/tmp/pi-monitor", id),
 		policy: { timeoutMs: DEFAULT_TIMEOUT_MS, persistent: false },
+		blocked: notBlocked(),
 		watch: { status: "attached" },
 		...overrides,
 	};
@@ -124,7 +126,36 @@ test("monitor_list text: running job first with its watch status, the ended job 
 	].join("\n"));
 	assert.equal(formatMonitorList([], [], now), "No running monitors.");
 	assert.deepEqual(monitorListDetails([ended], [], now), {
-		jobs: [{ taskId: "mon-1", description: "build", kind: "bash", state: "exited", pid: 100, pgid: 100, exit: { code: 0, signal: null }, secondsRunning: 3, watch: "ended(exit)", logs: ended.logs }],
+		jobs: [{ taskId: "mon-1", description: "build", kind: "bash", state: "exited", pid: 100, pgid: 100, exit: { code: 0, signal: null }, secondsRunning: 3, blocked: false, watch: "ended(exit)", logs: ended.logs }],
 		watches: [],
 	});
+});
+
+test("monitor_list text: a blocked job shows `blocked: <question>` on its line and in its details; output lowers it, the end of the job clears it", () => {
+	const now = T0 + 12_000;
+	const jobs = new JobRegistry();
+	const job = record("mon-1", { description: "deploy" });
+	jobs.add(job);
+	assert.equal(formatMonitorList(jobs.list(), [], now), "- mon-1 [bash] deploy — running 12s, watch attached");
+	assert.deepEqual(monitorListDetails(jobs.list(), [], now).jobs[0], {
+		taskId: "mon-1", description: "deploy", kind: "bash", state: "running", pid: 100, pgid: 100, exit: null, secondsRunning: 12, watch: "attached", blocked: false, logs: job.logs,
+	});
+
+	assert.equal(feedLine(job.blocked, "::monitor-blocked:: Deploy to prod? [y/n]"), "Deploy to prod? [y/n]");
+	assert.equal(formatMonitorList(jobs.list(), [], now), "- mon-1 [bash] deploy — running 12s, blocked: Deploy to prod? [y/n], watch attached");
+	assert.deepEqual(monitorListDetails(jobs.list(), [], now).jobs[0], {
+		taskId: "mon-1", description: "deploy", kind: "bash", state: "running", pid: 100, pgid: 100, exit: null, secondsRunning: 12, watch: "attached", blocked: true, question: "Deploy to prod? [y/n]", logs: job.logs,
+	});
+
+	feedLine(job.blocked, "deployed anyway");
+	assert.equal(formatMonitorList(jobs.list(), [], now), "- mon-1 [bash] deploy — running 12s, watch attached", "output after the marker lowers the flag");
+
+	feedLine(job.blocked, "::monitor-blocked:: Again?");
+	jobs.watchEnded("mon-1", "deadline");
+	assert.equal(formatMonitorList(jobs.list(), [], now), "- mon-1 [bash] deploy — running 12s, blocked: Again?, watch ended(deadline)", "the flag is the job's, not the watch's");
+	jobs.recordKilled("mon-1", T0 + 13_000);
+	assert.equal(formatMonitorList(jobs.list(), [], now), "- mon-1 [bash] deploy — killed after 13s, watch ended(deadline)", "an ended job is never blocked");
+	const details = monitorListDetails(jobs.list(), [], now).jobs[0];
+	assert.equal(details.blocked, false);
+	assert.equal("question" in details, false, "no question once the flag is down");
 });

@@ -10,6 +10,7 @@
 
 import { type BashJob } from "./bash-job.ts";
 import { createBashWatch, watchBashJob, type BashWatch } from "./bash-watch.ts";
+import { notBlocked } from "./blocked.ts";
 import { JobRegistry, watchEndReason, type JobExit, type JobRecord, type JobState } from "./jobs.ts";
 import { formatJobEnded, lastLines } from "./notice.ts";
 import type { LogPaths } from "./paths.ts";
@@ -226,6 +227,7 @@ export class MonitorRuntime {
 				endedAt: undefined,
 				logs: watch.logs,
 				policy,
+				blocked: notBlocked(),
 				watch: { status: "attached" },
 			});
 		}

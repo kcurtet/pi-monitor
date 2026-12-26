@@ -5,6 +5,7 @@
  * keeps its attached watches in.
  */
 
+import { questionText } from "./blocked.ts";
 import type { JobExit, JobRecord, JobState, WatchStatus } from "./jobs.ts";
 import type { WatchCore } from "./watch-core.ts";
 
@@ -67,9 +68,10 @@ export function formatWatchStatus(watch: WatchStatus): string {
 	return watch.status === "attached" ? "attached" : `ended(${watch.reason})`;
 }
 
-/** One job line for `monitor_list` and `/monitors`. */
+/** One job line for `monitor_list` and `/monitors`; a blocked job says so with its question. */
 export function formatJobLine(job: JobRecord, now = Date.now()): string {
-	return `- ${job.id} [bash] ${job.description} — ${formatJobState(job, now)}, watch ${formatWatchStatus(job.watch)}`;
+	const blocked = job.blocked.blocked ? `, blocked: ${questionText(job.blocked.question)}` : "";
+	return `- ${job.id} [bash] ${job.description} — ${formatJobState(job, now)}${blocked}, watch ${formatWatchStatus(job.watch)}`;
 }
 
 /** One ws watch line (no job behind it: events and runtime, as in v0.1). */
@@ -101,6 +103,8 @@ export function monitorListDetails(jobs: JobRecord[], wsWatches: WatchCore[], no
 			exit: job.exit ?? null,
 			secondsRunning: job.state === "running" ? seconds(now - job.startedAt) : seconds((job.endedAt ?? now) - job.startedAt),
 			watch: formatWatchStatus(job.watch),
+			blocked: job.blocked.blocked,
+			...(job.blocked.blocked ? { question: job.blocked.question ?? "" } : {}),
 			logs: job.logs,
 		})),
 		watches: wsWatches.map((w) => ({
