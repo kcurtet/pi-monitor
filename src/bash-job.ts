@@ -128,7 +128,11 @@ export function startBashJob(options: BashJobOptions): BashJob {
 			for (const tailer of tailers()) tailer.stop();
 			exitHandlers.clear();
 			lineHandlers.clear();
-			job?.child.removeAllListeners("close"); // the exit is the next session's reconcile to record; the `error` listener stays (an unlistened error would be uncaught)
+			// The exit is the next session's reconcile to record; the `error` listener stays (an unlistened error
+			// would be uncaught). The child handle is unref'd: a job meant to outlive pi must not keep pi's event
+			// loop alive — a headless `pi -p` that started a persistent job otherwise never exits (seen in #8's smoke).
+			job?.child.removeAllListeners("close");
+			job?.child.unref();
 		},
 	};
 
