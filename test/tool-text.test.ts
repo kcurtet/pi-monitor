@@ -65,5 +65,6 @@ test("AC (h) README: the quiet parameters and when to use them, the debounce wit
 	assert.match(readme, /legitimately silent/i, "and that it is legitimately silent → stallMs off");
 	assert.match(readme, /never killed/i, "a stall never kills the job");
 	assert.match(readme, /⚠/, "the stalled flag in the footer");
-	assert.match(readme, /stall\.ts/, "the new modules in the layout");
+	assert.match(readme, /stall-timer\.ts/, "the new module in the layout");
+	assert.doesNotMatch(readme, /outlives its watch|the job's, like `blocked`/i, "the flag is the watch's (spec R6): no job-level wording left");
 });
