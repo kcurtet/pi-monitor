@@ -359,10 +359,11 @@ test("AC (b) blocked: output after the marker lowers the flag; a later marker ra
 	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
 });
 
-test("AC (c) blocked: 200 noisy lines then the marker in one burst → the blocked notice carries the marker line and the question; the marker survives the events cap", { timeout: 20_000 }, async () => {
-	// The events batch is held (10 s) so the whole burst is pending when the 1.2 s deadline drains it.
+test("AC (c) blocked: 200 noisy lines, the marker, 200 more in one burst → the blocked notice carries the marker line and the question; the marker survives the events cap", { timeout: 20_000 }, async () => {
+	// The events batch is held (10 s) so the whole burst (401 lines) is pending when the 1.2 s deadline drains it:
+	// 201 overflows with the marker already in the buffer, i.e. through the real cap (200).
 	const h = harness({ flushMs: 10_000 });
-	h.start(`for i in $(seq 1 200); do echo "noise $i"; done; echo "${MARKER}"; sleep 30`, { timeout_ms: 1_200 });
+	h.start(`for i in $(seq 1 200); do echo "noise $i"; done; echo "${MARKER}"; for i in $(seq 1 200); do echo "after $i"; done; sleep 30`, { timeout_ms: 1_200 });
 	const notice = await waitFor(() => h.blocked()[0], "the blocked notice");
 	assert.equal(notice.question, "Deploy to prod? [y/n]");
 	assert.deepEqual(notice.lines, [MARKER], "the marker line is present");
@@ -370,10 +371,12 @@ test("AC (c) blocked: 200 noisy lines then the marker in one burst → the block
 
 	const deadline = await waitFor(() => h.finals().find((n) => n.reason === "deadline"), "the deadline notice");
 	assert.equal(deadline.lines.length, 200, "the pending buffer is capped at 200");
-	assert.ok(deadline.lines.includes(MARKER), "the marker is the line the cap kept");
-	assert.ok(!deadline.lines.includes("noise 1"), "the oldest noisy line is what the cap dropped");
-	assert.equal(deadline.lines[0], "noise 2");
-	assert.ok(deadline.text.includes("… (+185 more, total 201 events, 1 dropped (overflow))"), deadline.text);
+	assert.ok(deadline.lines.includes(MARKER), "the marker is in the notice after 200 newer lines");
+	assert.equal(deadline.lines[0], MARKER, "every line older than the marker went first");
+	assert.ok(!deadline.lines.some((line) => line.startsWith("noise ")), "the 200 noisy lines are what the cap dropped");
+	assert.deepEqual(deadline.lines.slice(1, 3), ["after 2", "after 3"], "then the oldest ordinary line once no noise is left");
+	assert.equal(deadline.lines.at(-1), "after 200");
+	assert.ok(deadline.text.includes("… (+185 more, total 401 events, 201 dropped (overflow))"), deadline.text);
 	assert.equal(groupAlive(h.rt.jobs.get("mon-1")!.pgid), true);
 	h.rt.stop({ taskId: "all" });
 	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);

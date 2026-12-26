@@ -55,6 +55,25 @@ test("AC (c) pure: a kept line (a ::monitor-blocked:: marker) is never dropped b
 	assert.equal(buffer.dropped, 51, "a drained buffer starts over; totals are kept");
 });
 
+test("AC (c) pure: a kept line survives 200 newer ordinary lines — every overflow evicts an ordinary line (the oldest first), never the marker", () => {
+	const buffer = new EventBuffer();
+	const marker = "::monitor-blocked:: Deploy to prod? [y/n]";
+	for (let i = 1; i <= 200; i++) buffer.push(`noise ${i}`);
+	buffer.push(marker, true);
+	for (let i = 1; i <= 200; i++) buffer.push(`after ${i}`); // newer than the marker, past the point where the oldest ordinary line is the marker's neighbour
+	assert.equal(buffer.pending.length, 200, "the cap holds");
+	assert.equal(buffer.dropped, 201, "one ordinary line per overflow");
+	assert.equal(buffer.eventCount, 401);
+
+	const drained = buffer.drain();
+	assert.equal(drained.length, 200);
+	assert.ok(drained.includes(marker), "the marker is in drain() after 200 newer lines");
+	assert.equal(drained[0], marker, "every line older than the marker was a victim first");
+	assert.deepEqual(drained.slice(1, 3), ["after 2", "after 3"], "then the oldest ordinary ones, in order");
+	assert.equal(drained.at(-1), "after 200");
+	assert.ok(!drained.some((line) => line.startsWith("noise ")), "the 200 noise lines went, then `after 1`: never the marker");
+});
+
 test("EventBuffer: when every pending line is kept the cap still holds — the oldest kept line goes", () => {
 	const buffer = new EventBuffer();
 	for (let i = 1; i <= MAX_PENDING + 1; i++) buffer.push(`kept ${i}`, true);
