@@ -16,6 +16,8 @@
  *
  * Quiet policy (`./policy.ts`): with `notifyOn`, only the lines matching it
  * (the raw line, before the tag) become events — the log files keep them all.
+ * With `untilExit` the core sends no events notices: the lines wait for the
+ * final one (`./watch-core.ts`).
  */
 
 import { startBashJob, type BashJob, type JobStream } from "./bash-job.ts";
@@ -134,6 +136,7 @@ export function watchBashJob(options: BashWatchAttachOptions): BashWatch {
 		logs,
 		pid: job.pid,
 		flushMs: options.flushMs,
+		untilExit: quiet?.untilExit,
 		deliver: options.deliver,
 		onEnded: (watch) => {
 			unsubscribeExit?.();

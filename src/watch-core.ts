@@ -32,6 +32,8 @@ export interface WatchCoreOptions {
 	pid?: number;
 	/** Events batching interval (default `FLUSH_INTERVAL_MS`). */
 	flushMs?: number;
+	/** Quiet policy: no `events` notices — the lines still fill the buffer for the final notice. */
+	untilExit?: boolean;
 	/** Formats and sends a notice. */
 	deliver: (notice: Notice) => void;
 	/** Called once, after the final notice, when the watch must be forgotten. */
@@ -50,6 +52,7 @@ export class WatchCore {
 	/** Why the watch ended (the final notice's reason, or the one given to `dispose`). */
 	endReason: string | undefined;
 	private readonly flushMs: number;
+	private readonly untilExit: boolean;
 	private readonly deliver: WatchCoreOptions["deliver"];
 	private readonly onEnded: WatchCoreOptions["onEnded"];
 	private flushTimer?: ReturnType<typeof setTimeout>;
@@ -62,6 +65,7 @@ export class WatchCore {
 		this.logs = options.logs;
 		this.pid = options.pid;
 		this.flushMs = options.flushMs ?? FLUSH_INTERVAL_MS;
+		this.untilExit = options.untilExit === true;
 		this.deliver = options.deliver;
 		this.onEnded = options.onEnded;
 	}
@@ -74,11 +78,15 @@ export class WatchCore {
 		return this.events.pending.length;
 	}
 
-	/** One output line becomes one event; ignored once the watch has ended. `keep` exempts it from the overflow cap (a blocked marker). */
+	/**
+	 * One output line becomes one event; ignored once the watch has ended.
+	 * `keep` exempts it from the overflow cap (a blocked marker). With
+	 * `untilExit` the line only joins the buffer: the final notice carries it.
+	 */
 	push(line: string, keep = false): void {
 		if (this.closed) return;
 		this.events.push(line, keep);
-		this.scheduleFlush();
+		if (!this.untilExit) this.scheduleFlush();
 	}
 
 	/**

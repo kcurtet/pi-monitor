@@ -180,3 +180,39 @@ test("monitor_attach takes notifyOn: only the new output's matching lines are de
 	assert.equal(h.rt.jobs.get("mon-1")!.policy.notifyOn?.source, "^keep", "the job's last policy is the attach's");
 	await h.stopAll();
 });
+
+test("AC (d) quiet: untilExit — lines arrive, no events notice is ever sent; on exit exactly one exit notice, carrying the last lines", { timeout: 20_000 }, async () => {
+	const h = harness({ flushMs: 150 });
+	const started = h.start('echo a; echo b; sleep 0.5; echo c', { untilExit: true, persistent: true });
+	assert.equal(started.details.untilExit, true);
+	assert.match(started.text, /not on each event \(untilExit\)/);
+	await waitFor(() => h.finals()[0], "the exit notice", 5_000);
+	await sleep(400);
+	assert.equal(h.events().length, 0, `no events notice: ${JSON.stringify(h.notices.map((n) => n.text))}`);
+	assert.deepEqual(h.notices.map((n) => [n.isFinal, n.reason, n.lines]), [[true, "exited cleanly", ["a", "b", "c"]]], "one exit notice with the job's lines as its last events");
+	assert.ok(h.notices[0].text.includes("Total events: 3"), h.notices[0].text);
+	assert.equal(stdoutLog(h), "a\nb\nc\n", "the log is untouched by the policy");
+});
+
+test("untilExit keeps delivering the blocked and the deadline notices (they always trigger a turn)", { timeout: 20_000 }, async () => {
+	const h = harness({ flushMs: 150 });
+	h.start('echo "::monitor-blocked:: Ship?"; sleep 30', { untilExit: true, timeout_ms: 600 });
+	const blocked = await waitFor(() => h.notices.find((n) => n.reason === "blocked"), "the blocked notice");
+	assert.equal(blocked.question, "Ship?");
+	const deadline = await waitFor(() => h.finals()[0], "the deadline notice");
+	assert.equal(deadline.reason, "deadline");
+	await sleep(200);
+	assert.equal(h.events().length, 0, "still no events notice");
+	assert.deepEqual(h.notices.map((n) => n.reason), ["blocked", "deadline"]);
+	await h.stopAll();
+});
+
+test("untilExit + notifyOn: only the matching lines are counted and carried by the exit notice; the rest never leaves the log", { timeout: 20_000 }, async () => {
+	const h = harness({ flushMs: 150 });
+	h.start('echo "keep 1"; echo drop; echo "keep 2"', { untilExit: true, notifyOn: "^keep" });
+	const exit = await waitFor(() => h.finals()[0], "the exit notice", 5_000);
+	assert.deepEqual(exit.lines, ["keep 1", "keep 2"]);
+	assert.ok(exit.text.includes("Total events: 2"), exit.text);
+	assert.equal(h.events().length, 0);
+	assert.equal(stdoutLog(h), "keep 1\ndrop\nkeep 2\n");
+});
