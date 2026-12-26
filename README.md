@@ -18,7 +18,7 @@ A **job** is the process `monitor` started (its own process group, output in two
 While there is something to show, pi's footer carries **one `pi-monitor` status line** (it shares the footer's status line with the other extensions and is cut to the terminal width, so it stays compact):
 
 ```
-monitor 3 running · ⛔ mon-3 deploy 5s · mon-1 build 12s · ⚠ mon-4 test 1m 05s · +2 more
+monitor 5 running · ⛔ mon-3 deploy 5s · ⚠ mon-4 test 1m 05s · mon-1 build 12s · +2 more
 ```
 
 - A **running count**, then per job `id short-description` (cut to 20 characters) and its outcome: the elapsed time (`12s`, `1m 05s`, `2h 13m`) while it runs, `exit N` (or `signal X`) once it exited, `killed` once `monitor_stop` got it. Blocked jobs come first with `⛔`, then stalled ones with `⚠` (the flag the quiet-watches ticket produces; it is rendered from now on), then the rest by start time. At most 3 jobs are listed, then `+N more` — `/monitors` has them all.
@@ -51,7 +51,7 @@ Rules that go with it: the job's stdin is closed (`stdio: "ignore"`), so prefer 
 | `monitor_stop` | Kill a job by `taskId` — its whole process group (SIGTERM, SIGKILL after 5 s), no notice — or `"all"` for every running monitor |
 | `monitor_list` | List the session's jobs, running first, each with its watch status (`attached` / `ended(deadline)` / …), `blocked: <question>` while a job is blocked, and the exit of the ended ones; then the WebSocket watches |
 
-`/monitors` lists every job of the session from the UI — one line each: state, blocked question, watch status, events delivered by its watches and both log paths — then the WebSocket watches. `/monitors <id>` shows that job's last **30 log lines**: stdout first, then stderr below, tagged `[stderr]`, only when it has output (the two logs are separate files, so they cannot be interleaved). Both are one multi-line message (back-to-back notifications replace each other in the TUI), and an unknown id says so. Events are batched (≤2s) and capped per notification; overflow drops oldest lines and reports the drop count.
+`/monitors` lists every job of the session from the UI — one line each: state, blocked question, watch status, `N events` (its watches' event count) and both log paths — then the WebSocket watches. `/monitors <id>` shows that job's last **30 log lines**: stdout first, then stderr below, tagged `[stderr]`, only when it has output (the two logs are separate files, so they cannot be interleaved). Both are one multi-line message (back-to-back notifications replace each other in the TUI), and an unknown id says so. Events are batched (≤2s) and capped per notification; overflow drops oldest lines and reports the drop count.
 
 ## Job output and logs
 
