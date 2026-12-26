@@ -56,7 +56,7 @@ test("stalled: ⚠ after the blocked ones, before the rest, with the warning ton
 	const line = formatFooter(
 		[job("mon-1", { stalled: true }), job("mon-2", { blocked: true, stalled: true }), job("mon-3"), job("mon-4", { stalled: true, startedAt: T0 - S })],
 		T0,
-		4, // all four listed: the order is what is under test
+		{ maxJobs: 4 }, // all four listed: the order is what is under test
 	)!;
 	assert.equal(line.text, "monitor 4 running · ⛔ mon-2 job mon-2 0s · ⚠ mon-4 job mon-4 1s · ⚠ mon-1 job mon-1 0s · mon-3 job mon-3 0s");
 	assert.deepEqual(line.segments.map((s) => s.tone), ["dim", "error", "warning", "warning", "dim"]);
@@ -134,12 +134,50 @@ test("paintFooter: each segment gets its own tone through the injected colour fu
 	assert.equal(paintFooter(line, (tone, text) => `<${tone}>${text}</>`), "<dim>monitor 2 running</><error> · ⛔ mon-1 job mon-1 0s</><dim> · mon-2 job mon-2 0s</>");
 });
 
+/** The footer is scoped to the session's directory: `jobs` are the ones about this session (the runtime's choice), `elsewhere` the other running jobs, collapsed into one count. */
+test("scoped: nothing of this session and jobs running elsewhere → the total count and one dim `+N elsewhere`, never an empty line; nothing anywhere → no line", () => {
+	assert.equal(formatFooter([], T0), undefined, "nothing anywhere: no line, as before");
+	assert.equal(formatFooter([], T0, { elsewhere: 0 }), undefined, "a zero count is no segment");
+	const line = formatFooter([], T0, { elsewhere: 2 })!;
+	assert.equal(line.text, "monitor 2 running · +2 elsewhere");
+	assert.equal(line.running, 2, "`monitor N running` is the total of the running jobs");
+	assert.equal(line.tone, "dim");
+	assert.deepEqual(line.segments, [{ text: "monitor 2 running", tone: "dim" }, { text: " · +2 elsewhere", tone: "dim" }]);
+});
+
+test("scoped: the jobs of this session are listed as today, the elsewhere ones only counted — no id, no ⛔ and no ⚠ of theirs in the line", () => {
+	const line = formatFooter([job("mon-1", { description: "build" })], T0 + 5 * S, { elsewhere: 1 })!;
+	assert.equal(line.text, "monitor 2 running · mon-1 build 5s · +1 elsewhere");
+	assert.equal(line.running, 2);
+	assert.equal(line.tone, "dim");
+	assert.doesNotMatch(line.text, /⛔|⚠/);
+	assert.deepEqual(ids(line), ["mon-1"], "the count names no job");
+});
+
+test("scoped: `+N more` and `+N elsewhere` can both appear, in that order, both dim", () => {
+	const line = formatFooter([1, 2, 3, 4].map((n) => job(`mon-${n}`)), T0, { elsewhere: 2 })!;
+	assert.equal(line.text, "monitor 6 running · mon-1 job mon-1 0s · mon-2 job mon-2 0s · mon-3 job mon-3 0s · +1 more · +2 elsewhere");
+	assert.deepEqual(line.segments.slice(-2), [{ text: " · +1 more", tone: "dim" }, { text: " · +2 elsewhere", tone: "dim" }]);
+	assert.equal(line.running, 6);
+});
+
+test("scoped: an outcome of this session stays listed next to the count; a blocked job of this session keeps its ⛔ and the error tone (never hidden behind the count)", () => {
+	const line = formatFooter([job("mon-1", { state: "exited", exit: { code: 0, signal: null }, endedAt: T0 + S })], T0 + 5 * S, { elsewhere: 1 })!;
+	assert.equal(line.text, "monitor 1 running · mon-1 job mon-1 exit 0 · +1 elsewhere");
+	const blocked = formatFooter([job("mon-2", { blocked: true })], T0, { elsewhere: 3 })!;
+	assert.equal(blocked.text, "monitor 4 running · ⛔ mon-2 job mon-2 0s · +3 elsewhere");
+	assert.equal(blocked.tone, "error");
+	assert.equal(blocked.segments.at(-1)?.tone, "dim");
+});
+
 test("AC (h) glue + README: one status key, painted per segment with the theme, started at session_start (UI modes only), stopped at session_shutdown; /monitors is one multi-line message; README documents both", () => {
 	const glue = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
 	assert.match(glue, /const STATUS_KEY = "pi-monitor";/);
 	assert.match(glue, /setStatus\(STATUS_KEY, paintFooter\(line, \(tone, text\) => ctx\.ui\.theme\.fg\(tone, text\)\)\)/);
 	assert.match(glue, /setStatus\(STATUS_KEY, undefined\)/);
 	assert.match(glue, /onJobsChanged: \(\) => footer\?\.refresh\(\)/);
+	assert.match(glue, /sessionCwd: \(\) => process\.cwd\(\)/, "the session's cwd reaches the runtime through its seam (read at render time; the default made explicit)");
+	assert.match(glue, /const \{ jobs, elsewhere \} = runtime\.footerJobs\(\);\s*return formatFooter\(jobs, Date\.now\(\), \{ elsewhere \}\);/, "the runtime scopes the line; the rest is collapsed");
 	assert.match(glue, /pi\.on\("session_start", async \(_event, ctx\) => \{\s*footer\?\.stop\(\);\s*footer = undefined;/, "started at session start");
 	assert.match(glue, /if \(!ctx\.hasUI\) return;[^\n]*\n[\s\S]*?footer = new FooterController\(/, "the controller is created only where there is a footer (the registry reconcile of #8 runs before that guard, in every mode)");
 	assert.match(glue, /pi\.on\("session_shutdown", async \(\) => \{\s*footer\?\.stop\(\);\s*footer = undefined;\s*runtime\.shutdown\(\);/);
@@ -150,4 +188,7 @@ test("AC (h) glue + README: one status key, painted per segment with the theme, 
 	assert.match(readme, /\/monitors <id>/);
 	assert.match(readme, /[Ff]ooter/);
 	assert.match(readme, /\+N more/);
+	assert.match(readme, /\+N elsewhere/);
+	assert.match(readme, /[Ss]coped to (the|this) session's directory/);
+	assert.doesNotMatch(readme, /#\d+/);
 });
