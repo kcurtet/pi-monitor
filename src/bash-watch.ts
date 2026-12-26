@@ -13,12 +13,23 @@
  * Notice lines: stdout lines as written; stderr lines prefixed `[stderr] `
  * (the tag is applied here, where the two streams are merged into one). A
  * `::monitor-blocked::` marker line is never dropped by the overflow cap.
+ *
+ * Quiet policy (`./policy.ts`): with `notifyOn`, only the lines matching it
+ * (the raw line, before the tag) become events — the log files keep them all.
+ * With `untilExit` the core sends no events notices: the lines wait for the
+ * final one (`./watch-core.ts`). With `stallMs` the watch measures the job's
+ * silence (`./stall-timer.ts`) — every output line resets it, matching or
+ * not — and reports a stall to the runtime (`onStall`), which decides. The
+ * `stalled` flag is this watch's (`stalled`), not the job's: it goes with
+ * the watch.
  */
 
 import { startBashJob, type BashJob, type JobStream } from "./bash-job.ts";
 import { markerQuestion } from "./blocked.ts";
 import { exitReason } from "./notice.ts";
 import type { LogPaths } from "./paths.ts";
+import { isEventLine, type QuietPolicy } from "./policy.ts";
+import { StallTimer } from "./stall-timer.ts";
 import { WatchCore, type WatchCoreOptions } from "./watch-core.ts";
 
 export const STDERR_TAG = "[stderr]";
@@ -35,8 +46,14 @@ export interface BashWatchOptions {
 	logDirectory?: string;
 	/** Log polling interval of the job (default `DEFAULT_POLL_MS`). */
 	pollMs?: number;
-	/** Events batching interval (default `FLUSH_INTERVAL_MS`). */
+	/** Events debounce (default `FLUSH_INTERVAL_MS`). */
 	flushMs?: number;
+	/** Max-wait of the events debounce (default `MAX_WAIT_MS`). */
+	maxWaitMs?: number;
+	/** The quiet part of the watch policy (`notifyOn`, `untilExit`, `stallMs`); absent = every line is an event, no stall detection. */
+	quiet?: QuietPolicy;
+	/** `stallMs` of silence from the job: the runtime decides (the notice; the flag is the watch's). */
+	onStall?: (silentMs: number) => void;
 	/** SIGKILL follows SIGTERM after this long (default `KILL_ESCALATE_MS`). */
 	escalateMs?: number;
 	deliver: WatchCoreOptions["deliver"];
@@ -51,8 +68,14 @@ export interface BashWatchAttachOptions {
 	description: string;
 	/** Watch deadline in ms; 0 = none (persistent). */
 	timeoutMs: number;
-	/** Events batching interval (default `FLUSH_INTERVAL_MS`). */
+	/** Events debounce (default `FLUSH_INTERVAL_MS`). */
 	flushMs?: number;
+	/** Max-wait of the events debounce (default `MAX_WAIT_MS`). */
+	maxWaitMs?: number;
+	/** The quiet part of the watch policy (`notifyOn`, `untilExit`, `stallMs`); absent = every line is an event, no stall detection. */
+	quiet?: QuietPolicy;
+	/** `stallMs` of silence from the job: the runtime decides (the notice; the flag is the watch's). */
+	onStall?: (silentMs: number) => void;
 	deliver: WatchCoreOptions["deliver"];
 	onEnded?: WatchCoreOptions["onEnded"];
 }
@@ -64,6 +87,8 @@ export interface BashWatch {
 	readonly pid: number;
 	readonly pgid: number;
 	readonly logs: LogPaths;
+	/** The watch's `stalled` flag (policy `stallMs`): up after `stallMs` of silence, down with the next output line, down for good once the watch ended. */
+	readonly stalled: boolean;
 	/** The job exited: deliver what is on disk, then the one exit notice. */
 	exit(code: number | null, signal: string | null): void;
 	/** End the watch without any notice (monitor_stop); the reason is kept for `onEnded`. */
@@ -93,6 +118,9 @@ export function createBashWatch(options: BashWatchOptions): BashWatch {
 		description: options.description,
 		timeoutMs: options.timeoutMs,
 		flushMs: options.flushMs,
+		maxWaitMs: options.maxWaitMs,
+		quiet: options.quiet,
+		onStall: options.onStall,
 		deliver: options.deliver,
 		onEnded: options.onEnded,
 	});
@@ -107,12 +135,17 @@ export function createBashWatch(options: BashWatchOptions): BashWatch {
  */
 export function watchBashJob(options: BashWatchAttachOptions): BashWatch {
 	const { job } = options;
+	const quiet = options.quiet;
 	const logs = job.logs;
 	let unsubscribeExit: (() => void) | undefined;
 	let unsubscribeLines: (() => void) | undefined;
+	const stall = quiet && quiet.stallMs > 0 ? new StallTimer(quiet.stallMs, (silentMs) => options.onStall?.(silentMs)) : undefined;
 
 	function pushLine(line: string, stream: JobStream): void {
-		if (line.trim()) core.push(stream === "stderr" ? `${STDERR_TAG} ${line}` : line, markerQuestion(line) !== undefined);
+		if (!line.trim()) return; // a blank line is not output: no event, and no end of a silence
+		stall?.touch();
+		if (quiet && !isEventLine(quiet, line)) return; // not an event under the policy; it is on disk all the same
+		core.push(stream === "stderr" ? `${STDERR_TAG} ${line}` : line, markerQuestion(line) !== undefined);
 	}
 
 	const core = new WatchCore({
@@ -122,10 +155,13 @@ export function watchBashJob(options: BashWatchAttachOptions): BashWatch {
 		logs,
 		pid: job.pid,
 		flushMs: options.flushMs,
+		maxWaitMs: options.maxWaitMs,
+		untilExit: quiet?.untilExit,
 		deliver: options.deliver,
 		onEnded: (watch) => {
 			unsubscribeExit?.();
 			unsubscribeLines?.();
+			stall?.stop(); // the detection lives with the watch
 			options.onEnded?.(watch);
 		},
 	});
@@ -140,6 +176,9 @@ export function watchBashJob(options: BashWatchAttachOptions): BashWatch {
 			return job.pgid;
 		},
 		logs,
+		get stalled() {
+			return stall?.stalled ?? false;
+		},
 		exit(code, signal) {
 			if (core.closed) return;
 			job.pollNow(); // what is on disk joins the exit notice
@@ -159,6 +198,7 @@ export function watchBashJob(options: BashWatchAttachOptions): BashWatch {
 	// fastest command reaches this subscription.
 	unsubscribeExit = job.onExit((exit) => watch.exit(exit.code, exit.signal));
 	unsubscribeLines = job.onLine(pushLine);
+	stall?.start();
 	core.armDeadline(options.timeoutMs, () => {
 		job.pollNow(); // what is on disk joins the deadline notice; the job goes on writing
 		core.finalize("deadline");

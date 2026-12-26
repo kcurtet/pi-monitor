@@ -5,7 +5,8 @@
  * the job goes on. The runtime records a job's exit here even when nobody is
  * watching, and only `monitor_stop` marks a job `killed`. A job's blocked
  * flag (`./blocked.ts`) lives on its record: it is the job's state, scanned
- * whether or not a watch is attached, and goes down when the job ends.
+ * whether or not a watch is attached, and goes down when the job ends. The
+ * stalled flag is **not** here: it is a watch's (a policy, `./stall-timer.ts`).
  */
 
 import { notBlocked, type BlockedFlag } from "./blocked.ts";

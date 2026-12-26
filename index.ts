@@ -44,14 +44,14 @@ const runtime = new MonitorRuntime({ deliver: notify, onJobsChanged: () => foote
 
 /** Format and deliver a notification to the agent (triggers a turn when idle). */
 function notify(notice: Notice): void {
-	const { watch, lines, isFinal, reason, question } = notice;
-	const content = renderNotice(watch, lines, isFinal, reason, { question });
+	const { watch, lines, isFinal, reason, question, silentMs } = notice;
+	const content = renderNotice(watch, lines, isFinal, reason, { question, silentMs });
 	pi.sendMessage(
 		{
 			customType: "monitor-event",
 			content,
 			display: true,
-			details: { taskId: watch.id, description: watch.description, isFinal, reason: reason ?? null, ...(question !== undefined ? { question } : {}) },
+			details: { taskId: watch.id, description: watch.description, isFinal, reason: reason ?? null, ...(question !== undefined ? { question } : {}), ...(silentMs !== undefined ? { silentMs } : {}) },
 		},
 		{ triggerTurn: true },
 	);
@@ -65,6 +65,14 @@ function toResult(result: OpResult) {
 const MINUTES = DEFAULT_TIMEOUT_MS / 60000;
 const HOURS = MAX_TIMEOUT_MS / 3_600_000;
 const DEADLINE_TEXT = `The deadline ends the watch only — the job keeps running and you are told how to re-attach (monitor_attach). Default ${MINUTES} minutes, max ${HOURS} h. Ignored when persistent is true.`;
+const NOTIFY_ON_TEXT = "JavaScript regular expression (case-sensitive); only output lines matching it become events — everything still goes to the log files. For chatty output.";
+const UNTIL_EXIT_TEXT = "No events notices at all: only the exit notice (plus deadline, blocked and stalled). For chatty jobs when you only need to know how they end.";
+const STALL_MS_TEXT = "Opt-in stall detection: one stalled notice if the job prints nothing for this many ms (the job is never killed for it; the footer shows ⚠ until it prints again). Leave it off for jobs that are legitimately silent (until-loops with sleep).";
+const QUIET_PARAMS = {
+	notifyOn: Type.Optional(Type.String({ description: NOTIFY_ON_TEXT })),
+	untilExit: Type.Optional(Type.Boolean({ description: UNTIL_EXIT_TEXT })),
+	stallMs: Type.Optional(Type.Number({ minimum: 1000, description: STALL_MS_TEXT })),
+};
 
 const MonitorParams = Type.Object(
 	{
@@ -77,6 +85,7 @@ const MonitorParams = Type.Object(
 		description: Type.String({ description: "Short human-readable description of what is being monitored (shown in notifications and monitor_list)." }),
 		timeout_ms: Type.Optional(Type.Number({ minimum: 1000, description: `Watch deadline in ms. ${DEADLINE_TEXT}` })),
 		persistent: Type.Optional(Type.Boolean({ description: "No watch deadline (the watch runs until the job exits, monitor_stop or session end)." })),
+		...QUIET_PARAMS,
 	},
 	{ $id: "MonitorParams" },
 );
@@ -84,8 +93,9 @@ const MonitorParams = Type.Object(
 const MonitorAttachParams = Type.Object(
 	{
 		taskId: Type.String({ description: "ID of the job to watch (its monitor taskId, e.g. mon-1)." }),
-		timeout_ms: Type.Optional(Type.Number({ minimum: 1000, description: `Watch deadline in ms for this watch. ${DEADLINE_TEXT} Omit both policy parameters to restore the job's last watch policy.` })),
-		persistent: Type.Optional(Type.Boolean({ description: "No watch deadline for this watch. Omit both policy parameters to restore the job's last watch policy." })),
+		timeout_ms: Type.Optional(Type.Number({ minimum: 1000, description: `Watch deadline in ms for this watch. ${DEADLINE_TEXT} Omit every policy parameter to restore the job's last watch policy.` })),
+		persistent: Type.Optional(Type.Boolean({ description: "No watch deadline for this watch. Omit every policy parameter to restore the job's last watch policy." })),
+		...QUIET_PARAMS,
 	},
 	{ $id: "MonitorAttachParams" },
 );

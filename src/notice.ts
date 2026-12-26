@@ -22,6 +22,8 @@ export interface RenderOptions {
 	now?: number;
 	/** The marker's question of a `blocked` notice. */
 	question?: string;
+	/** The silence of a `stalled` notice. */
+	silentMs?: number;
 }
 
 /** The line every notice of a command watch ends with: where the full output is. */
@@ -46,6 +48,7 @@ export interface NoticeView {
 export function renderNotice(watch: NoticeView, lines: string[], isFinal: boolean, reason: string | undefined, options: RenderOptions = {}): string {
 	if (isFinal) return formatFinalNotice(watch, lines, reason, options.now ?? Date.now());
 	if (reason === "blocked" && options.question !== undefined) return formatBlockedNotice(watch, options.question, lines.at(-1) ?? "");
+	if (reason === "stalled" && options.silentMs !== undefined) return formatStalledNotice(watch, options.silentMs);
 	return formatEventsNotice(watch, lines);
 }
 
@@ -113,6 +116,24 @@ export function formatBlockedNotice(watch: NoticeView, question: string, line: s
 	const header = `[Monitor ${watch.id} — ${watch.description}] Blocked: ${questionText(question)}`;
 	const logLine = formatLogPathLine(watch.logs);
 	return [header, BLOCKED_INSTRUCTION, ...(logLine ? [logLine] : []), truncateLine(line)].join("\n");
+}
+
+/**
+ * What the agent does with a `Stalled:` notice (spec R6): the job is never
+ * killed for a stall; the flag clears when it prints again; a job that needs
+ * something it cannot ask for is handled like a blocked one.
+ */
+export const STALLED_HINT =
+	"The job is still running and was not killed (a stall never kills it); the footer shows it as ⚠ until it prints again, and a later silence raises it again. If it is waiting for something it cannot ask for — its stdin is closed — read its log, then monitor_stop it and run the step non-interactively, or ask the user to run it.";
+
+/**
+ * The stalled notice (not final: the watch goes on and still reports the
+ * exit or the deadline): the silence, the hint, the log paths.
+ */
+export function formatStalledNotice(watch: NoticeView, silentMs: number): string {
+	const header = `[Monitor ${watch.id} — ${watch.description}] Stalled: no output for ${Math.max(1, Math.round(silentMs / 1000))}s.`;
+	const logLine = formatLogPathLine(watch.logs);
+	return [header, STALLED_HINT, ...(logLine ? [logLine] : [])].join("\n");
 }
 
 /**
