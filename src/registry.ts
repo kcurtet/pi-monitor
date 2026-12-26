@@ -96,6 +96,8 @@ export function monitorListDetails(jobs: JobRecord[], wsWatches: WatchCore[], no
 			description: job.description,
 			kind: "bash",
 			state: job.state,
+			pid: job.pid,
+			pgid: job.pgid,
 			exit: job.exit ?? null,
 			secondsRunning: job.state === "running" ? seconds(now - job.startedAt) : seconds((job.endedAt ?? now) - job.startedAt),
 			watch: formatWatchStatus(job.watch),

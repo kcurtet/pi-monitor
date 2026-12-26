@@ -124,7 +124,7 @@ test("monitor_list text: running job first with its watch status, the ended job 
 	].join("\n"));
 	assert.equal(formatMonitorList([], [], now), "No running monitors.");
 	assert.deepEqual(monitorListDetails([ended], [], now), {
-		jobs: [{ taskId: "mon-1", description: "build", kind: "bash", state: "exited", exit: { code: 0, signal: null }, secondsRunning: 3, watch: "ended(exit)", logs: ended.logs }],
+		jobs: [{ taskId: "mon-1", description: "build", kind: "bash", state: "exited", pid: 100, pgid: 100, exit: { code: 0, signal: null }, secondsRunning: 3, watch: "ended(exit)", logs: ended.logs }],
 		watches: [],
 	});
 });
