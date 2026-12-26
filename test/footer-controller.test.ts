@@ -98,6 +98,39 @@ test("the interval is unref'd (it never keeps the process alive) and a refresh a
 	}
 });
 
+test("a sink that throws in a tick never reaches uncaughtException (pi exits the session on one): the controller stops the timer and clears once", async () => {
+	// The trap: an uncaught exception in the test process lands here and fails the test.
+	const uncaught: unknown[] = [];
+	const trap = (error: unknown) => uncaught.push(error);
+	process.once("uncaughtException", trap);
+	try {
+		let renders = 0;
+		let sets = 0;
+		let clears = 0;
+		const c = new FooterController({
+			render: () => (renders++, LINE(`x${renders}`)),
+			sink: {
+				set: () => {
+					if (++sets === 2) throw new Error("setStatus failed");
+				},
+				clear: () => {
+					clears++;
+				},
+			},
+			intervalMs: 10,
+		});
+		c.refresh(); // first render and set: fine, the timer is armed
+		await until(() => renders >= 2, "the second render (the one that throws)");
+		await sleep(80);
+		assert.deepEqual(uncaught, [], "nothing escaped the tick");
+		assert.equal(renders, 2, "no render after the failure: the timer is gone");
+		assert.equal(clears, 1, "the status was cleared once");
+		assert.equal(c.active, false);
+	} finally {
+		process.removeListener("uncaughtException", trap);
+	}
+});
+
 test("the sink receives the whole line, so the glue can colour each segment with its tone", () => {
 	const seen: FooterLine[] = [];
 	const c = new FooterController({

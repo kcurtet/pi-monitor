@@ -73,8 +73,28 @@ export class FooterController {
 
 	private startTimer(): void {
 		if (this.timer) return;
-		this.timer = setInterval(() => this.refresh(), this.options.intervalMs ?? FOOTER_INTERVAL_MS);
+		this.timer = setInterval(() => this.tick(), this.options.intervalMs ?? FOOTER_INTERVAL_MS);
 		this.timer.unref?.(); // a display refresh never keeps the process alive
+	}
+
+	/**
+	 * A failure in a tick is contained here: it cannot reach the caller (a
+	 * timer), and an uncaught exception ends the whole pi session with
+	 * `process.exit(1)` (pi 1.12.0, `interactive-mode.js`, the uncaughtException
+	 * handler). The footer is display only — stop refreshing and clear it.
+	 */
+	private tick(): void {
+		try {
+			this.refresh();
+		} catch {
+			this.stopTimer();
+			this.shown = false;
+			try {
+				this.options.sink.clear();
+			} catch {
+				// nothing left to do: the status API itself is failing
+			}
+		}
 	}
 
 	private stopTimer(): void {
