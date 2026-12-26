@@ -1,16 +1,22 @@
 /**
- * A watch on a shell command (Node only, no pi): spawns the job as its own
- * process group with its output on disk (`./job.ts`), tails the two log files
- * (`./tail.ts`) into the watch core, and turns exit / deadline / stop into the
- * core's single final notice. The glue only supplies `deliver`.
+ * A watch on a bash job (Node only, no pi): two tailers (`./tail.ts`) feed the
+ * job's log files into the watch core, which turns exit / deadline / stop into
+ * the core's single final notice. The glue only supplies `deliver`.
+ *
+ * A watch is a subscription to a job (`./bash-job.ts`), not the job's owner:
+ * `createBashWatch` starts a job and watches it (what `monitor` does);
+ * `watchBashJob` watches a job that already runs, from the current end of its
+ * logs (what `monitor_attach` does). Both end at the deadline and leave the
+ * job running; only `BashJob.kill()` ends the job.
  *
  * Notice lines: stdout lines as written; stderr lines prefixed `[stderr] `
  * (the tag is applied here, where the two files are merged into one stream).
  */
 
+import { startBashJob, type BashJob } from "./bash-job.ts";
+import type { LogOffsets } from "./job.ts";
 import { exitReason } from "./notice.ts";
-import { startJob, killJobGroup, groupAlive, KILL_ESCALATE_MS, type Job } from "./job.ts";
-import { logDirectory, logPaths, type LogPaths } from "./paths.ts";
+import type { LogPaths } from "./paths.ts";
 import { DEFAULT_POLL_MS, FileTailer } from "./tail.ts";
 import { WatchCore, type WatchCoreOptions } from "./watch-core.ts";
 
@@ -20,7 +26,7 @@ export interface BashWatchOptions {
 	id: string;
 	description: string;
 	command: string;
-	/** Watch deadline in ms; 0 = none (persistent). Expiry kills the job (until ticket #4). */
+	/** Watch deadline in ms; 0 = none (persistent). Expiry ends the watch, never the job. */
 	timeoutMs: number;
 	/** The shell that runs `command` (`<shell> -c <command>`); default `/bin/sh`. */
 	shell?: string;
@@ -34,26 +40,78 @@ export interface BashWatchOptions {
 	escalateMs?: number;
 	deliver: WatchCoreOptions["deliver"];
 	onEnded?: WatchCoreOptions["onEnded"];
+	/** The job's exit, reported even after this watch ended (the runtime records it). */
+	onExit?: (exit: { code: number | null; signal: string | null }) => void;
+}
+
+export interface BashWatchAttachOptions {
+	job: BashJob;
+	id: string;
+	description: string;
+	/** Watch deadline in ms; 0 = none (persistent). */
+	timeoutMs: number;
+	pollMs?: number;
+	flushMs?: number;
+	deliver: WatchCoreOptions["deliver"];
+	onEnded?: WatchCoreOptions["onEnded"];
 }
 
 export interface BashWatch {
 	readonly core: WatchCore;
+	readonly job: BashJob;
 	/** 0 when the job could not be spawned. */
 	readonly pid: number;
 	readonly pgid: number;
 	readonly logs: LogPaths;
-	/** Kill the whole job group (SIGTERM, SIGKILL after the escalation). Idempotent. */
-	stop(): void;
-	/** Session shutdown: kill the group, end the watch without a notice. */
+	/** The job exited: deliver what is on disk, then the one exit notice. */
+	exit(code: number | null, signal: string | null): void;
+	/** End the watch without any notice (monitor_stop); the reason is kept for `onEnded`. */
+	end(reason: string): void;
+	/** Session shutdown: end the watch silently and kill the job's group. */
 	dispose(): void;
 }
 
+/** `monitor`: start the job, then watch it from the first byte it writes. */
 export function createBashWatch(options: BashWatchOptions): BashWatch {
-	const logs = logPaths(options.logDirectory ?? logDirectory(), options.id);
-	// Created after the spawn, from the offsets measured before it (see startJob).
+	let watch: BashWatch | undefined;
+	const job = startBashJob({
+		id: options.id,
+		command: options.command,
+		shell: options.shell,
+		logDirectory: options.logDirectory,
+		escalateMs: options.escalateMs,
+		onError: (message) => {
+			watch?.core.push(`[spawn error] ${message}`);
+			watch?.core.finalize("error");
+		},
+	});
+	watch = watchBashJob({
+		job,
+		id: options.id,
+		description: options.description,
+		timeoutMs: options.timeoutMs,
+		pollMs: options.pollMs,
+		flushMs: options.flushMs,
+		deliver: options.deliver,
+		onEnded: options.onEnded,
+		from: job.offsets,
+	});
+	if (job.pgid > 0) job.onExit((exit) => options.onExit?.(exit));
+	return watch;
+}
+
+/**
+ * `monitor_attach`: a new watch on a running job. It starts at the current end
+ * of the log files — nothing is replayed — and ends with the job's exit notice
+ * or at the deadline. `from` is for the starting watch (the pre-spawn offsets).
+ */
+export function watchBashJob(options: BashWatchAttachOptions & { from?: LogOffsets }): BashWatch {
+	const { job } = options;
+	const logs = job.logs;
 	let tailOut: FileTailer | undefined;
 	let tailErr: FileTailer | undefined;
 	const tailers = (): FileTailer[] => (tailOut && tailErr ? [tailOut, tailErr] : []);
+	let unsubscribe: (() => void) | undefined;
 
 	function pushLine(line: string): void {
 		if (line.trim()) core.push(line);
@@ -77,77 +135,51 @@ export function createBashWatch(options: BashWatchOptions): BashWatch {
 		description: options.description,
 		kind: "bash",
 		logs,
+		pid: job.pid,
 		flushMs: options.flushMs,
 		deliver: options.deliver,
 		onEnded: (watch) => {
+			unsubscribe?.();
 			for (const tailer of tailers()) tailer.stop();
 			options.onEnded?.(watch);
 		},
 	});
 
-	let job: Job | undefined;
-	let cancelEscalation: (() => void) | undefined;
-
 	const watch: BashWatch = {
 		core,
+		job,
 		get pid() {
-			return job?.pid ?? 0;
+			return job.pid;
 		},
 		get pgid() {
-			return job?.pgid ?? 0;
+			return job.pgid;
 		},
 		logs,
-		stop() {
-			if (!job) return;
-			tailNow();
-			flushPartials();
-			cancelEscalation?.();
-			cancelEscalation = killJobGroup(job.pgid, options.escalateMs ?? KILL_ESCALATE_MS);
-		},
-		dispose() {
-			core.dispose();
-			for (const tailer of tailers()) tailer.stop();
-			if (!job) return;
-			cancelEscalation?.();
-			cancelEscalation = killJobGroup(job.pgid, options.escalateMs ?? KILL_ESCALATE_MS);
-		},
-	};
-
-	try {
-		job = startJob(options.command, logs, { shell: options.shell });
-	} catch (err) {
-		// Reported like an asynchronous spawn error: after the tool has returned.
-		const message = err instanceof Error ? err.message : String(err);
-		process.nextTick(() => {
-			core.push(`[spawn error] ${message}`);
-			core.finalize("error");
-		});
-		return watch;
-	}
-
-	tailOut = new FileTailer(logs.stdout, (line) => pushLine(line), { startAt: job.offsets.stdout });
-	tailErr = new FileTailer(logs.stderr, (line) => pushLine(`${STDERR_TAG} ${line}`), { startAt: job.offsets.stderr });
-	job.child.once("error", (err) => {
-		core.push(`[spawn error] ${err.message}`);
-		core.finalize("error");
-	});
-	job.child.once("close", (code, signal) => {
-		if (!core.closed) {
+		exit(code, signal) {
+			if (core.closed) return;
 			tailNow();
 			flushPartials();
 			core.finalize(exitReason(code, signal));
-		}
-		// The escalation timer only goes once the whole group is gone: a leader can
-		// exit on SIGTERM while a grandchild that ignores it still needs the SIGKILL.
-		if (!groupAlive(job!.pgid)) {
-			cancelEscalation?.();
-			cancelEscalation = undefined;
-		}
-	});
+		},
+		end(reason) {
+			core.dispose(reason);
+		},
+		dispose() {
+			core.dispose("detached");
+			job.kill();
+		},
+	};
+
+	// The `close` event is always delivered on a later tick, so the exit of even the
+	// fastest command reaches this subscription.
+	unsubscribe = job.onExit((exit) => watch.exit(exit.code, exit.signal));
+	const from = options.from;
+	tailOut = new FileTailer(logs.stdout, (line) => pushLine(line), from ? { startAt: from.stdout } : {});
+	tailErr = new FileTailer(logs.stderr, (line) => pushLine(`${STDERR_TAG} ${line}`), from ? { startAt: from.stderr } : {});
 	for (const tailer of tailers()) tailer.start(options.pollMs ?? DEFAULT_POLL_MS);
 	core.armDeadline(options.timeoutMs, () => {
-		watch.stop();
-		core.finalize("timeout");
+		tailNow(); // what is on disk joins the deadline notice; the job goes on writing
+		core.finalize("deadline");
 	});
 	return watch;
 }
