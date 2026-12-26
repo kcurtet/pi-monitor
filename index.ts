@@ -11,8 +11,13 @@
  * writing to its logs, and `monitor_attach` watches it again. Only
  * `monitor_stop` kills a job (its whole process group), silently.
  *
+ * While there is something to show, one status line in pi's footer (key
+ * `pi-monitor`) summarises the jobs — running count, per-job state, blocked
+ * and stalled first; `/monitors` lists them and `/monitors <id>` shows a
+ * job's last log lines.
+ *
  * Layout: this file is the pi-facing glue (tool registration, the `/monitors`
- * command, the session hook, notice delivery). Everything else lives in ./src
+ * command, the footer status line, the session hooks, notice delivery). Everything else lives in ./src
  * as Node-only modules covered by `node --test` with real processes; the
  * operations behind the tools are in ./src/runtime.ts.
  */
@@ -20,6 +25,8 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
+import { formatFooter, paintFooter } from "./src/footer.ts";
+import { FooterController } from "./src/footer-controller.ts";
 import { renderNotice } from "./src/notice.ts";
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS } from "./src/policy.ts";
 import { NO_MONITORS_TEXT } from "./src/registry.ts";
@@ -28,8 +35,12 @@ import { MonitorRuntime } from "./src/runtime.ts";
 import type { OpResult } from "./src/runtime.ts";
 import type { Notice } from "./src/watch-core.ts";
 
+/** The one key the footer status line is set under (every extension shares the footer's status line). */
+const STATUS_KEY = "pi-monitor";
+
 let pi: ExtensionAPI;
-const runtime = new MonitorRuntime({ deliver: notify });
+let footer: FooterController | undefined;
+const runtime = new MonitorRuntime({ deliver: notify, onJobsChanged: () => footer?.refresh() });
 
 /** Format and deliver a notification to the agent (triggers a turn when idle). */
 function notify(notice: Notice): void {
@@ -130,18 +141,36 @@ export default function monitorExtension(api: ExtensionAPI) {
 	});
 
 	pi.registerCommand("monitors", {
-		description: "List jobs and watches",
-		handler: async (_args, ctx) => {
+		description: "List jobs and watches; /monitors <id> shows a job's last 30 log lines",
+		handler: async (args, ctx) => {
+			// One message, whatever the number of lines: back-to-back notifies replace each other in the TUI,
+			// so only the last line would be seen. A message is rendered as multi-line text.
+			const id = args.trim();
 			const lines = runtime.lines();
-			if (lines.length === 0) {
-				ctx.ui.notify("No running monitors", "info");
-				return;
-			}
-			for (const line of lines) ctx.ui.notify(line, "info");
+			const text = lines.length > 0 ? lines.join("\n") : NO_MONITORS_TEXT;
+			ctx.ui.notify(id ? runtime.detail(id).text : text, "info");
 		},
 	});
 
+	pi.on("session_start", async (_event, ctx) => {
+		footer?.stop();
+		footer = undefined;
+		if (!ctx.hasUI) return; // print / JSON mode: no footer (setStatus would be a no-op, the timer useless)
+		// The status API takes a plain string: each segment of the line carries its own tone through the theme
+		// (error = blocked, warning = stalled, dim otherwise). `ctx.ui.theme` is a getter, so a theme change applies.
+		footer = new FooterController({
+			render: () => formatFooter(runtime.footerJobs(), Date.now()),
+			sink: {
+				set: (line) => ctx.ui.setStatus(STATUS_KEY, paintFooter(line, (tone, text) => ctx.ui.theme.fg(tone, text))),
+				clear: () => ctx.ui.setStatus(STATUS_KEY, undefined),
+			},
+		});
+		footer.start(); // no jobs → nothing set, no timer (AC a)
+	});
+
 	pi.on("session_shutdown", async () => {
+		footer?.stop();
+		footer = undefined;
 		runtime.shutdown();
 	});
 }

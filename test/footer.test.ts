@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { formatElapsed, formatFooter, paintFooter, shortDescription, type FooterJob, type FooterLine } from "../src/footer.ts";
@@ -109,4 +110,21 @@ test("paintFooter: each segment gets its own tone through the injected colour fu
 	const line = formatFooter([job("mon-1", { blocked: true }), job("mon-2")], T0)!;
 	assert.equal(line.segments.map((s) => s.text).join(""), line.text);
 	assert.equal(paintFooter(line, (tone, text) => `<${tone}>${text}</>`), "<dim>monitor 2 running</><error> · ⛔ mon-1 job mon-1 0s</><dim> · mon-2 job mon-2 0s</>");
+});
+
+test("AC (h) glue + README: one status key, painted per segment with the theme, started at session_start (UI modes only), stopped at session_shutdown; /monitors is one multi-line message; README documents both", () => {
+	const glue = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
+	assert.match(glue, /const STATUS_KEY = "pi-monitor";/);
+	assert.match(glue, /setStatus\(STATUS_KEY, paintFooter\(line, \(tone, text\) => ctx\.ui\.theme\.fg\(tone, text\)\)\)/);
+	assert.match(glue, /setStatus\(STATUS_KEY, undefined\)/);
+	assert.match(glue, /onJobsChanged: \(\) => footer\?\.refresh\(\)/);
+	assert.match(glue, /pi\.on\("session_start", async \(_event, ctx\) => \{\s*footer\?\.stop\(\);\s*footer = undefined;\s*if \(!ctx\.hasUI\) return;/, "started at session start, only where there is a footer");
+	assert.match(glue, /pi\.on\("session_shutdown", async \(\) => \{\s*footer\?\.stop\(\);\s*footer = undefined;\s*runtime\.shutdown\(\);/);
+	assert.match(glue, /ctx\.ui\.notify\(id \? runtime\.detail\(id\)\.text : text, "info"\)/);
+	assert.ok(!/for \(const line of lines\) ctx\.ui\.notify/.test(glue), "one message: consecutive notifies collapse into the last line (pi's showStatus)");
+
+	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+	assert.match(readme, /\/monitors <id>/);
+	assert.match(readme, /[Ff]ooter/);
+	assert.match(readme, /\+N more/);
 });
