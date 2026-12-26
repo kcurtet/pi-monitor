@@ -176,12 +176,15 @@ export default function monitorExtension(api: ExtensionAPI) {
 		footer = undefined;
 		// Durable jobs (spec R3): reconcile the registry file, then — only when there is something to list — one
 		// informational message about the jobs still running and the ones that ended since the last shutdown.
-		// `deliverAs: "nextTurn"` queues it for the next user prompt: the agent reads it then, no turn is triggered
-		// (pi 1.12.0 has no "silent" delivery; extensions.md, "pi.sendMessage": nextTurn "does not interrupt or
-		// trigger anything"). Reconcile runs in print / JSON mode too: the registry must be true whatever the mode.
+		// Sent without `triggerTurn` while the session is idle: pi appends it to the session without starting a
+		// turn (extensions.md, "pi.sendMessage": "Without it, an idle session stores the message without starting
+		// a turn") — it sits in the context *before* the user's next prompt, which stays the last thing said (pi
+		// 1.12.0 has no "silent" delivery mode; `nextTurn` would inject the message after the prompt, and the
+		// model then reads it as the turn's only content — seen in the ticket #8 smoke). Reconcile runs in print /
+		// JSON mode too: the registry must be true whatever the mode.
 		const detached = runtime.reconcile();
 		if (detached !== undefined) {
-			pi.sendMessage({ customType: "monitor-detached", content: detached.text, display: true, details: { reason: detached.details.reason, running: detached.details.running, ended: detached.details.ended } }, { deliverAs: "nextTurn" });
+			pi.sendMessage({ customType: "monitor-detached", content: detached.text, display: true, details: { reason: detached.details.reason, running: detached.details.running, ended: detached.details.ended } });
 		}
 		if (!ctx.hasUI) return; // print / JSON mode: no footer (setStatus would be a no-op, the timer useless)
 		// The status API takes a plain string: each segment of the line carries its own tone through the theme

@@ -248,13 +248,13 @@ test("a shut-down runtime is inert: the exit of a job that ends after the shutdo
 
 test("AC (j): README and glue — durability, the registry location, the TTL and ttl_ms are documented; the detached-jobs message is queued for the next turn (no triggerTurn) and the TTL parameter is in the schema", () => {
 	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
-	for (const pattern of [/## What happens across restarts/, /jobs\.json/, /lastShutdownAt/, /deliverAs: "nextTurn"/, /killed\(ttl\)/, /ttl_ms/, /1 min – 7 days/, /exit unknown/, /jobs\.json\.corrupt/, /not\*\* an immortal job/, /no live synchronisation/, /monitor_attach\(\{"taskId": "mon-N"\}\)/]) {
+	for (const pattern of [/## What happens across restarts/, /jobs\.json/, /lastShutdownAt/, /without starting a turn/, /killed\(ttl\)/, /ttl_ms/, /1 min – 7 days/, /exit unknown/, /jobs\.json\.corrupt/, /not\*\* an immortal job/, /no live synchronisation/, /monitor_attach\(\{"taskId": "mon-N"\}\)/]) {
 		assert.match(readme, pattern, `README mentions ${pattern}`);
 	}
 	assert.doesNotMatch(readme, /durable-registry ticket/, "no forward reference to this ticket is left");
 	assert.doesNotMatch(readme, /does not outlive the session/, "the orphan outlives the session since this ticket");
 	const glue = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
-	assert.match(glue, /customType: "monitor-detached".*\{ deliverAs: "nextTurn" \}/s, "the detached-jobs message is queued for the next prompt");
+	assert.match(glue, /pi\.sendMessage\(\{ customType: "monitor-detached",[^\n]*\}\);/, "the detached-jobs message is appended to the idle session (no options: no triggerTurn, no nextTurn)");
 	const start = glue.slice(glue.indexOf('pi.on("session_start"'), glue.indexOf('pi.on("session_shutdown"'));
 	assert.doesNotMatch(start, /triggerTurn: true/, "session_start triggers no turn");
 	assert.match(glue, /ttl_ms: Type\.Optional\(Type\.Number\(\{ minimum: 60_000, maximum: 604_800_000/);

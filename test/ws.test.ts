@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
+import { mkdtempSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Duplex } from "node:stream";
 import test, { after } from "node:test";
 
@@ -37,6 +40,7 @@ interface WsServer {
 
 const servers: WsServer[] = [];
 after(() => {
+	for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 	for (const server of servers) server.close();
 });
 
@@ -79,9 +83,14 @@ async function wsServer(): Promise<WsServer> {
 	return ws;
 }
 
+/** A temp registry/log directory per harness: the runtime must never read or write the real `~/.pi/agent/pi-monitor` from a test. */
+const dirs: string[] = [];
+
 function harness() {
 	const notices: Notice[] = [];
-	const rt = new MonitorRuntime({ deliver: (notice) => notices.push(notice), flushMs: 100, maxWaitMs: 500 });
+	const dir = mkdtempSync(join(tmpdir(), "pi-monitor-ws-"));
+	dirs.push(dir);
+	const rt = new MonitorRuntime({ deliver: (notice) => notices.push(notice), flushMs: 100, maxWaitMs: 500, logDirectory: dir });
 	const events = () => notices.filter((n) => !n.isFinal && n.reason === undefined);
 	const finals = () => notices.filter((n) => n.isFinal);
 	return { rt, notices, events, finals };

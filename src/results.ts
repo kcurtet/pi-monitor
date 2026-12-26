@@ -53,12 +53,12 @@ export const MONITOR_ATTACH_DESCRIPTION =
 
 /** `…watch ends in 60s unless the job exits first — the job itself keeps running` / `…persistent — …`. */
 export function formatWatchExpiry(policy: WatchPolicy, noun: "job" | "source" = "job"): string {
-	if (policy.persistent) return `persistent — runs until monitor_stop or session end`;
+	if (policy.persistent) return noun === "job" ? `persistent — no watch deadline; the job ends at its exit, monitor_stop or its TTL` : `persistent — runs until monitor_stop or session end`;
 	return `watch ends in ${seconds(policy.timeoutMs)}s unless the ${noun} exits first — the job itself keeps running`;
 }
 
 export function formatStarted(view: { id: string; description: string; kind: "command" | "websocket"; policy: WatchPolicy; logs: LogPaths | undefined; ttlMs?: number }): string {
-	const expiry = view.policy.persistent ? formatWatchExpiry(view.policy) : formatWatchExpiry(view.policy, view.kind === "command" ? "job" : "source");
+	const expiry = formatWatchExpiry(view.policy, view.kind === "command" ? "job" : "source");
 	const logs = view.logs ? ` Logs: ${view.logs.stdout} (stderr: ${view.logs.stderr}).` : "";
 	const ttl = view.ttlMs === undefined ? "" : ` The job itself is killed after ${formatElapsed(view.ttlMs)} (its TTL, ttl_ms).`;
 	const what = view.policy.untilExit
