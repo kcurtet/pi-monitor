@@ -41,3 +41,29 @@ test("the glue registers exactly these strings (index.ts cannot be imported here
 	assert.match(glue, /promptGuidelines:\s*MONITOR_GUIDELINES,/);
 	assert.match(glue, /description:\s*MONITOR_ATTACH_DESCRIPTION,/);
 });
+
+test("AC (h) tools: the monitor description and a guideline teach the quiet policy (notifyOn, untilExit, stallMs) and the legitimately-silent rule; monitor_attach's description says it takes the same parameters", () => {
+	for (const [where, text] of [["description", MONITOR_DESCRIPTION], ["guidelines", MONITOR_GUIDELINES.join("\n")]] as const) {
+		for (const parameter of ["notifyOn", "untilExit", "stallMs"]) assert.match(text, new RegExp(`\\b${parameter}\\b`), `${where}: names ${parameter}`);
+	}
+	assert.match(MONITOR_DESCRIPTION, /legitimately silent|legitimately quiet/, "stallMs is opt-in for a reason");
+	assert.match(MONITOR_DESCRIPTION, /debounce|max-wait|30 s/, "the description states the batching");
+	const quiet = MONITOR_GUIDELINES.filter((g) => /notifyOn/.test(g));
+	assert.equal(quiet.length, 1, "one guideline for the quiet policy");
+	assert.match(quiet[0], /\bmonitor\b/, "it names the tool it refers to");
+	assert.match(quiet[0], /untilExit/);
+	assert.match(quiet[0], /stallMs off|leave stallMs/, "and the legitimately-silent rule");
+	assert.match(MONITOR_ATTACH_DESCRIPTION, /notifyOn, untilExit, stallMs|same (policy )?parameters/, "monitor_attach takes the policy parameters too");
+});
+
+test("AC (h) README: the quiet parameters and when to use them, the debounce with the max-wait, the until-loop rule, the stalled footer flag", () => {
+	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+	for (const parameter of ["notifyOn", "untilExit", "stallMs"]) assert.match(readme, new RegExp(`\\b${parameter}\\b`), `README names ${parameter}`);
+	assert.match(readme, /max-wait|at most 30 s|at most 30s/i, "the debounce's max-wait");
+	assert.match(readme, /2 s after the last/i, "the debounce");
+	assert.match(readme, /until .*; do sleep 2; done/, "the until-loop pattern");
+	assert.match(readme, /legitimately silent/i, "and that it is legitimately silent → stallMs off");
+	assert.match(readme, /never killed/i, "a stall never kills the job");
+	assert.match(readme, /⚠/, "the stalled flag in the footer");
+	assert.match(readme, /stall\.ts/, "the new modules in the layout");
+});
