@@ -207,6 +207,7 @@ test("after /new the new session's runtime is live: a job started there reaches 
 		await waitFor(() => (b.statuses.at(-1)?.text?.includes(`${id} after new exit 0`) ? true : undefined), "the footer of session B to show the outcome");
 		assert.ok(b.statuses.every((status) => status.key === "pi-monitor"), "one status key");
 		assert.equal(a.messages.length, 0, "nothing of session B reaches session A: its job printed nothing and its watch ended at the shutdown");
+		assert.equal(a.statuses.at(-1)?.text, undefined, "and nothing sets session A's footer again after its shutdown cleared it");
 	} finally {
 		await b.shutdown();
 		await a.shutdown();
