@@ -2,21 +2,31 @@
 
 Monitor tool for [pi](https://github.com/earendil-works/pi), modeled on Claude Code's Monitor tool.
 
-The agent starts a watch on a **shell command** (each stdout line is an event; exit ends the watch) or a **WebSocket** (each text frame is an event; close ends the watch). The tool returns immediately with a `taskId`; events are delivered later as messages that trigger a turn when the agent is idle — no polling, no sleeping.
+The agent starts a **job** with a shell command (each new stdout line is an event; the job's exit ends the watch) or a **WebSocket** watch (each text frame is an event; close ends the watch). The tool returns immediately with a `taskId`; events are delivered later as messages that trigger a turn when the agent is idle — no polling, no sleeping.
+
+## Jobs and watches
+
+A **job** is the process `monitor` started (its own process group, output in two log files); a **watch** is a subscription to that output. They are separate things with the same id (`mon-N`), and the watch is the ephemeral one:
+
+- **The deadline ends the watch, never the job.** `timeout_ms` (default 10 min, max 24 h) ends the watch only: the `deadline` notice says the job is still running and how to re-attach. The job keeps running and writing to its logs. `persistent: true` = no watch deadline. A WebSocket watch has no job, so its deadline just ends it (re-arm with a new `monitor`).
+- **Re-attach after a deadline:** `monitor_attach({ "taskId": "mon-N" })` adds a new watch on the running job. It delivers the job's *new* output (nothing is replayed — the log files hold the earlier output), one notice when the job exits, and ends at its own deadline like a fresh watch. With neither `timeout_ms` nor `persistent` it restores the job's last watch policy. Only one watch per job: attaching to a job that already has one is refused.
+- **Attaching to an ended job** returns its exit (`exit 0`, `signal SIGTERM`, …) and its last lines instead, and creates no watch: the last 15 lines of each log file (the per-notice cap), each cut to 500 characters, stderr tagged `[stderr]`. Jobs stay listed for the rest of the session after they end.
+- **Only `monitor_stop` kills a job.** It signals the whole process group (SIGTERM, SIGKILL after 5 s) and ends the watch *silently* — there is no "stopped" notice. `taskId: "all"` stops every running job and WebSocket watch; with nothing running it says so. Leaving the session (`session_shutdown`) still kills every job, watched or not — the durable-registry ticket changes that.
 
 ## Tools
 
 | Tool | Purpose |
 |---|---|
-| `monitor` | Start a watch (`command` XOR `ws`), with `description`, `timeout_ms` (default 10 min, max 1 h; one notice at expiry, re-arm to continue) or `persistent` (session lifetime) |
-| `monitor_stop` | Kill a watch by `taskId` — a command watch's whole process group (SIGTERM, SIGKILL after 5 s) |
-| `monitor_list` | List running watches |
+| `monitor` | Start a job and its watch (`command` XOR `ws`), with `description`, `timeout_ms` (default 10 min, max 24 h; ends the watch only, the job keeps running) or `persistent` (no watch deadline) |
+| `monitor_attach` | Watch a running job of this session again (`taskId`, optional `timeout_ms` / `persistent`; without them the job's last policy); an ended job answers with its exit and last lines |
+| `monitor_stop` | Kill a job by `taskId` — its whole process group (SIGTERM, SIGKILL after 5 s), no notice — or `"all"` for every running monitor |
+| `monitor_list` | List the session's jobs, running first, each with its watch status (`attached` / `ended(deadline)` / …) and the exit of the ended ones; then the WebSocket watches |
 
-`/monitors` lists running watches from the UI. Events are batched (≤2s) and capped per notification; overflow drops oldest lines and reports the drop count.
+`/monitors` lists the same from the UI. Events are batched (≤2s) and capped per notification; overflow drops oldest lines and reports the drop count.
 
 ## Job output and logs
 
-A watched command runs as the leader of its own process group with stdin closed, and its **stdout and stderr are appended to two log files**: `${PI_CODING_AGENT_DIR:-~/.pi/agent}/pi-monitor/<taskId>.stdout.log` and `<taskId>.stderr.log` (default `~/.pi/agent/pi-monitor/`). The extension never deletes them. **The full output is in the log files** — except when a log file is deleted or replaced while the job runs: the job keeps writing to the unlinked inode, so that output is lost (on Linux it can still be read through `/proc/<pid>/fd/<n>` while the job lives), the extension never recreates the path, and tailing resumes from byte 0 of a new file at the same path. A notification shows at most 15 lines, and every notification ends with the log paths (`Full output: … (stderr: …)`) so the agent can read the rest. Stderr lines are tagged `[stderr]` in notifications. Stopping a watch that is still running (`monitor_stop`, the deadline, or leaving the session) signals the whole process group, so the background children of a job that is still watched die with it. A command that backgrounds work with `&` and then exits ends its watch at once (the watch follows the group leader): the background child keeps running unwatched, and neither `monitor_stop` nor leaving the session kills it — use `wait`, or give the background work its own monitored command.
+A watched command runs as the leader of its own process group with stdin closed, and its **stdout and stderr are appended to two log files**: `${PI_CODING_AGENT_DIR:-~/.pi/agent}/pi-monitor/<taskId>.stdout.log` and `<taskId>.stderr.log` (default `~/.pi/agent/pi-monitor/`). The extension never deletes them. **The full output is in the log files** — except when a log file is deleted or replaced while the job runs: the job keeps writing to the unlinked inode, so that output is lost (on Linux it can still be read through `/proc/<pid>/fd/<n>` while the job lives), the extension never recreates the path, and tailing resumes from byte 0 of a new file at the same path. A notification shows at most 15 lines, and every notification ends with the log paths (`Full output: … (stderr: …)`) so the agent can read the rest. Stderr lines are tagged `[stderr]` in notifications. Stopping a job (`monitor_stop`, or leaving the session) signals the whole process group, so its background children die with it; a watch ending at its deadline signals nothing. A command that backgrounds work with `&` and then exits ends its watch at once (the watch follows the group leader): the background child keeps running unwatched, and neither `monitor_stop` (the job is already recorded as exited) nor leaving the session kills it — use `wait`, or give the background work its own monitored command.
 
 Watch ids are per-session counters, so two pi sessions running jobs at the same time currently share log file names (output is interleaved); the registry ticket will make ids unique per machine.
 
@@ -26,16 +36,20 @@ Requires Node ≥ 24 (tests and typecheck run directly on the TypeScript sources
 
 ```
 index.ts            glue: tools, /monitors, session hook, notice delivery (sendMessage)
-src/policy.ts        pure: constants (deadlines, caps)
+src/policy.ts        pure: constants (deadlines, caps) + watch policy resolution
+src/jobs.ts          pure: the job registry — one record per job (state, exit, last watch policy, watch status)
 src/task-id.ts       pure: `mon-N` id assignment
 src/event-buffer.ts  pure: pending lines, drop-oldest cap, dropped count
-src/notice.ts        pure: notification text (events, exit, timeout) + the log-path line
-src/paths.ts         pure: log directory and per-watch log file paths
+src/notice.ts        pure: notification text (events, exit, deadline) + the log-path line, last lines
+src/results.ts       pure: the text of the tool results (monitor, monitor_attach, monitor_stop)
+src/paths.ts         pure: log directory and per-job log file paths
 src/watch-core.ts    pure: watch lifecycle shared by command and ws watches (batching, deadline, final notice)
-src/registry.ts      pure: running watches + the monitor_list and /monitors text
+src/registry.ts      pure: attached watches map + the monitor_list and /monitors text
 src/job.ts           Node: detached spawn with log file descriptors, process-group kill
-src/tail.ts          Node: file tailer (polling; restarts from 0 if the file is deleted or replaced)
-src/bash-watch.ts    Node: a command watch = job + two tailers + watch core
+src/bash-job.ts      Node: a started job observed for its whole life (exit listeners, kill) — outlives its watches
+src/bash-watch.ts    Node: a watch on a bash job = two tailers + watch core (start a job, or attach to a running one)
+src/runtime.ts       Node: the session's jobs + watches; the operations behind the tools (deliver injected)
+src/tail.ts          Node: file tailer (polling; restarts from 0 if the file is deleted or replaced), last-lines read
 test/*.test.ts       node --test on the pure modules, plus real-process tests (≈13 s)
 ```
 
@@ -44,7 +58,7 @@ Pure modules import nothing beyond Node built-ins (never the pi packages); every
 - **Tests:** `node --test` from the repo root (≈13 s; it spawns and kills real processes).
 - **Typecheck:** `npx -y -p typescript tsc -p tsconfig.check.json`. The config resolves pi's type definitions from the installed pi (`~/.pi/agent/install/releases/<version>/node_modules`) and emits nothing; TypeScript itself comes from the npx cache, not the repo. When pi is upgraded, bump the release path in `tsconfig.check.json`.
 - **Dev loop:** symlink the checkout into pi's extensions directory and reload in a session — `ln -s /path/to/pi-monitor ~/.pi/agent/extensions/pi-monitor`, then `/reload`. If the extension is also installed as a package (settings `packages`), disable that entry while developing so two copies do not register the same tools.
-- **Headless smoke test:** `pi -ne -ns -nc -e ./index.ts -p 'reply with exactly: ok'` must print `ok` with nothing on stderr. To exercise a watch end to end: `pi -ne -ns -nc -e ./index.ts -p "Use the monitor tool with command 'echo smoke-ok' and description 'smoke', then when the notification arrives reply with the text it carried"` → prints `smoke-ok`. To exercise stop and list: monitor `bash -c 'echo out; echo err >&2; sleep 600'`, then `monitor_stop`, then `monitor_list` → `No running monitors.`, and `ps -eo pid,pgid,args | grep 'sleep 600'` shows nothing afterwards (the two `mon-N.*.log` files it leaves in `~/.pi/agent/pi-monitor/` can be removed by hand).
+- **Headless smoke test:** `pi -ne -ns -nc --no-session -e ./index.ts -p 'reply with exactly: ok'` must print `ok` with nothing on stderr. To exercise a watch end to end: `pi -ne -ns -nc --no-session -e ./index.ts -p "Use the monitor tool with command 'echo smoke-ok' and description 'smoke', then keep calling monitor_list until the notification arrives and reply with the text it carried"` → prints `smoke-ok`. To exercise deadline → attach → stop: monitor `sleep 600` with `timeout_ms: 5000`, keep calling `monitor_list` until the deadline notice, `monitor_attach` it, `monitor_stop` with `taskId: "all"`, then `monitor_list` → the job is listed as `killed … watch ended(stopped)`, and `ps -eo pid,pgid,args | grep 'sleep 600'` shows nothing afterwards (the two `mon-N.*.log` files it leaves in `~/.pi/agent/pi-monitor/` can be removed by hand).
 
 ## Install
 
