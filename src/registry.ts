@@ -70,10 +70,11 @@ export function formatWatchStatus(watch: WatchStatus): string {
 	return watch.status === "attached" ? "attached" : `ended(${watch.reason})`;
 }
 
-/** One job line for `monitor_list` and `/monitors`; a blocked job says so with its question. */
+/** One job line for `monitor_list` and `/monitors`; a blocked job says so with its question, a stalled one says so. */
 export function formatJobLine(job: JobRecord, now = Date.now()): string {
 	const blocked = job.blocked.blocked ? `, blocked: ${questionText(job.blocked.question)}` : "";
-	return `- ${job.id} [bash] ${job.description} — ${formatJobState(job, now)}${blocked}, watch ${formatWatchStatus(job.watch)}`;
+	const stalled = job.stalled ? ", stalled" : "";
+	return `- ${job.id} [bash] ${job.description} — ${formatJobState(job, now)}${blocked}${stalled}, watch ${formatWatchStatus(job.watch)}`;
 }
 
 /**
@@ -138,6 +139,7 @@ export function monitorListDetails(jobs: JobRecord[], wsWatches: WatchCore[], no
 			watch: formatWatchStatus(job.watch),
 			blocked: job.blocked.blocked,
 			...(job.blocked.blocked ? { question: job.blocked.question ?? "" } : {}),
+			stalled: job.stalled,
 			logs: job.logs,
 		})),
 		watches: wsWatches.map((w) => ({

@@ -25,6 +25,8 @@ export interface Notice {
 	reason: string | undefined;
 	/** The marker's question (`blocked` notices). */
 	question?: string;
+	/** How long the job has been silent (`stalled` notices). */
+	silentMs?: number;
 }
 
 export interface WatchCoreOptions {
@@ -116,6 +118,16 @@ export class WatchCore {
 		if (this.closed || this.events.pending.length === 0) return;
 		const lines = this.events.drain();
 		this.deliver({ watch: this, lines, isFinal: false, reason: undefined });
+	}
+
+	/**
+	 * The stalled notice (not final, not batched): the job side detected the
+	 * silence (`stallMs`) and the runtime raised the job's flag — once per
+	 * silent period; ignored once the watch has ended.
+	 */
+	stalled(silentMs: number): void {
+		if (this.closed) return;
+		this.deliver({ watch: this, lines: [], isFinal: false, reason: "stalled", silentMs });
 	}
 
 	/** `onExpire` when the deadline passes; `ms` ≤ 0 arms nothing. */

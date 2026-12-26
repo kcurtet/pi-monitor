@@ -8,8 +8,10 @@ import {
 	formatEventsNotice,
 	formatFinalNotice,
 	formatJobEnded,
+	formatStalledNotice,
 	lastLines,
 	renderNotice,
+	STALLED_HINT,
 	truncateLine,
 	type NoticeView,
 } from "../src/notice.ts";
@@ -195,6 +197,31 @@ test("tool result text: monitor started (id, logs, expiry), attached (policy, no
 		"AC (d) text: attaching to a blocked job says so with the question and the short instruction, after the normal attach text",
 	);
 
+	const stalled = formatAttachResult({ id: "mon-1", description: "d", policy: { timeoutMs: 60_000, persistent: false, notifyOn: undefined, untilExit: false, stallMs: 5_000 }, runningMs: 12_000, stalled: true });
+	assert.ok(stalled.startsWith(attached + " If the job prints nothing for 5s you get a stalled notice (the job is never killed for it)."), stalled);
+	assert.ok(stalled.endsWith(" The job is stalled (no output for longer than its stallMs); it was not killed and clears when it prints again."), "AC (e) text: attaching to a stalled job says so, after the quiet-policy sentence");
+	assert.equal(formatAttachResult({ id: "mon-1", description: "d", policy: { timeoutMs: 60_000, persistent: false, notifyOn: undefined, untilExit: false, stallMs: 0 }, runningMs: 12_000 }), attached, "no stallMs, not stalled: the text is unchanged (no quiet sentence at all)");
+	const startedQuiet = formatStarted({ id: "mon-3", description: "d", kind: "command", policy: { timeoutMs: 60_000, persistent: false, notifyOn: /^ERROR/, untilExit: true, stallMs: 5_000 }, logs: undefined });
+	assert.ok(startedQuiet.includes("not on each event (untilExit)") && startedQuiet.includes("Only lines matching /^ERROR/ become events (everything still goes to the log files).") && startedQuiet.includes("If the job prints nothing for 5s you get a stalled notice (the job is never killed for it)."), startedQuiet);
+	assert.equal(formatStarted({ id: "mon-4", description: "d", kind: "websocket", policy: { timeoutMs: 60_000, persistent: false, notifyOn: /^ERROR/, untilExit: false, stallMs: 0 }, logs: undefined }).includes("stalled notice"), false, "stallMs 0 says nothing");
+
 	assert.equal(formatStopped({ id: "mon-1", description: "d", kind: "job" }), "Stopped mon-1 (d): its process group was signalled (SIGTERM, SIGKILL after 5 s) and its watch ended without a notice.");
 	assert.equal(formatStopped({ id: "mon-2", description: "d", kind: "ws" }), "Stopped mon-2 (d): the WebSocket watch ended without a notice.");
+});
+
+test("AC (e) text: the stalled notice — header with the silence, the hint (never killed, ⚠ until it prints again, what to check), the log paths; no log files → no log line", () => {
+	const view = { id: "mon-1", description: "build", kind: "bash" as const, pid: 4242, startedAt: 0, stats: { eventCount: 3, dropped: 0 }, logs: logPaths("/logs", "mon-1") };
+	assert.equal(
+		formatStalledNotice(view, 5_020),
+		["[Monitor mon-1 — build] Stalled: no output for 5s.", STALLED_HINT, "Full output: /logs/mon-1.stdout.log (stderr: /logs/mon-1.stderr.log)"].join("\n"),
+	);
+	assert.match(STALLED_HINT, /still running and was not killed/);
+	assert.match(STALLED_HINT, /⚠ until it prints again/);
+	assert.match(STALLED_HINT, /stdin is closed/);
+	assert.match(STALLED_HINT, /monitor_stop it and run the step non-interactively, or ask the user to run it/);
+	assert.equal(formatStalledNotice({ ...view, logs: undefined }, 400).split("\n").length, 2, "no log line without log files");
+	assert.match(formatStalledNotice({ ...view, logs: undefined }, 400), /no output for 1s\./, "a sub-second silence rounds up to 1s, never 0s");
+	const rendered = renderNotice(view, [], false, "stalled", { silentMs: 5_020 });
+	assert.ok(rendered.startsWith("[Monitor mon-1 — build] Stalled: no output for 5s."), "the glue's entry point renders the stalled text");
+	assert.doesNotMatch(rendered, /new event|Keep working/, "it is not an events notice");
 });

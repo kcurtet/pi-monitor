@@ -44,14 +44,14 @@ const runtime = new MonitorRuntime({ deliver: notify, onJobsChanged: () => foote
 
 /** Format and deliver a notification to the agent (triggers a turn when idle). */
 function notify(notice: Notice): void {
-	const { watch, lines, isFinal, reason, question } = notice;
-	const content = renderNotice(watch, lines, isFinal, reason, { question });
+	const { watch, lines, isFinal, reason, question, silentMs } = notice;
+	const content = renderNotice(watch, lines, isFinal, reason, { question, silentMs });
 	pi.sendMessage(
 		{
 			customType: "monitor-event",
 			content,
 			display: true,
-			details: { taskId: watch.id, description: watch.description, isFinal, reason: reason ?? null, ...(question !== undefined ? { question } : {}) },
+			details: { taskId: watch.id, description: watch.description, isFinal, reason: reason ?? null, ...(question !== undefined ? { question } : {}), ...(silentMs !== undefined ? { silentMs } : {}) },
 		},
 		{ triggerTurn: true },
 	);

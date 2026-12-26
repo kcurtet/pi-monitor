@@ -75,12 +75,13 @@ function cap(text: string): string {
 }
 
 /** `monitor_attach` on a running job; `blocked` (the marker's question) adds that the job is blocked, with the instruction in short. */
-export function formatAttachResult(view: { id: string; description: string; policy: WatchPolicy; runningMs: number; blocked?: string }): string {
+export function formatAttachResult(view: { id: string; description: string; policy: WatchPolicy; runningMs: number; blocked?: string; stalled?: boolean }): string {
 	const blocked = view.blocked === undefined ? "" : ` The job is blocked: ${questionText(view.blocked)}. ${BLOCKED_SHORT}`;
+	const stalled = view.stalled ? " The job is stalled (no output for longer than its stallMs); it was not killed and clears when it prints again." : "";
 	const events = view.policy.untilExit
 		? "its new output is not delivered as events (untilExit): you get the notice when it exits, at the deadline, and if it blocks or stalls"
 		: "its new output from now on is delivered as events (nothing is replayed — read the log files for earlier output), then one notice when it exits";
-	return `Attached to job ${view.id} (${view.description}, running ${seconds(view.runningMs)}s): ${events}. ${cap(formatWatchExpiry(view.policy))}. Keep working — do not poll or sleep.${formatQuietPolicy(view.policy)}${blocked}`;
+	return `Attached to job ${view.id} (${view.description}, running ${seconds(view.runningMs)}s): ${events}. ${cap(formatWatchExpiry(view.policy))}. Keep working — do not poll or sleep.${formatQuietPolicy(view.policy)}${blocked}${stalled}`;
 }
 
 export function formatStopped(view: { id: string; description: string; kind: "job" | "ws" }): string {
