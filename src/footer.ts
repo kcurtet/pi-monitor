@@ -1,8 +1,9 @@
 /**
  * The footer line (pure: no pi, no Node I/O, no timers): the one status line
  * pi-monitor shows in pi's footer while there is something to show — the jobs
- * running now plus the ones that ended during this runtime, so their outcomes
- * stay visible (spec R1 / D10).
+ * **about this session** (its directory's, plus the ones it touched) running
+ * now or ended during this runtime, so their outcomes stay visible, and one
+ * count for every other running job (spec R2, D10).
  *
  * The line is built as **segments with a tone**, not as coloured text: the
  * status API takes a plain string, so the glue wraps each segment with the
@@ -41,8 +42,25 @@ export interface FooterLine {
 	segments: readonly FooterSegment[];
 	/** The strongest tone of the line (`error` > `warning` > `dim`) for a sink that takes one colour. */
 	tone: FooterTone;
-	/** How many jobs are running right now. */
+	/** How many jobs are running right now: the listed ones plus the collapsed ones (`elsewhere`). */
 	running: number;
+}
+
+/**
+ * What a session's footer is built from (`MonitorRuntime.footerJobs()`): the
+ * jobs about this session, and how many other jobs are running — every
+ * running record that is not in `jobs`, collapsed into one dim `+N elsewhere`
+ * so the line never hides that something else runs.
+ */
+export interface FooterSource {
+	jobs: readonly FooterJob[];
+	elsewhere: number;
+}
+
+/** The knobs of `formatFooter`: how many jobs are listed before `+N more`, and how many run elsewhere. */
+export interface FooterOptions {
+	maxJobs?: number;
+	elsewhere?: number;
 }
 
 /** Jobs listed before `+N more` (spec R1). */
@@ -88,14 +106,18 @@ function jobOutcome(job: FooterJob, now: number): string {
 }
 
 /**
- * The footer line for these jobs, or undefined when there is nothing to show.
- * Blocked jobs first (with `⛔`), then stalled ones (`⚠`), then the rest —
- * each group by start time; at most `maxJobs` listed, then `+N more`.
+ * The footer line for these jobs, or undefined when there is nothing to show
+ * — neither a job of this session nor a job running elsewhere. Blocked jobs
+ * first (with `⛔`), then stalled ones (`⚠`), then the rest — each group by
+ * start time; at most `maxJobs` listed, then `+N more`; the jobs running
+ * elsewhere are the last segment, `+N elsewhere`, when there are any. The
+ * running count is the total (the truth); the per-job segments are the given
+ * ones only.
  */
-export function formatFooter(jobs: readonly FooterJob[], now: number, maxJobs: number = FOOTER_MAX_JOBS): FooterLine | undefined {
-	if (jobs.length === 0) return undefined;
+export function formatFooter(jobs: readonly FooterJob[], now: number, { maxJobs = FOOTER_MAX_JOBS, elsewhere = 0 }: FooterOptions = {}): FooterLine | undefined {
+	if (jobs.length === 0 && elsewhere === 0) return undefined;
 	const ordered = [...jobs].sort((a, b) => TONE_ORDER[jobTone(a)] - TONE_ORDER[jobTone(b)] || a.startedAt - b.startedAt);
-	const running = jobs.reduce((count, job) => count + (job.state === "running" ? 1 : 0), 0);
+	const running = jobs.reduce((count, job) => count + (job.state === "running" ? 1 : 0), 0) + elsewhere;
 	const segments: FooterSegment[] = [{ text: `monitor ${running} running`, tone: "dim" }];
 	let tone: FooterTone = "dim";
 	for (const job of ordered.slice(0, maxJobs)) {
@@ -105,6 +127,7 @@ export function formatFooter(jobs: readonly FooterJob[], now: number, maxJobs: n
 		if (TONE_ORDER[jobT] < TONE_ORDER[tone]) tone = jobT;
 	}
 	if (ordered.length > maxJobs) segments.push({ text: `${SEPARATOR}+${ordered.length - maxJobs} more`, tone: "dim" });
+	if (elsewhere > 0) segments.push({ text: `${SEPARATOR}+${elsewhere} elsewhere`, tone: "dim" });
 	return { text: segments.map((s) => s.text).join(""), segments, tone, running };
 }
 

@@ -122,7 +122,7 @@ test("a ws watch has no job: no footer entry, no attach, and /monitors <id> says
 	const { taskId } = h.rt.start({ ws: server.url, description: "feed", persistent: true }).details;
 	await server.connected;
 	assert.equal(h.rt.jobs.size, 0, "no job behind a ws watch");
-	assert.deepEqual(h.rt.footerJobs(), [], "no footer entry");
+	assert.deepEqual(h.rt.footerJobs(), { jobs: [], elsewhere: 0 }, "no footer entry");
 	assert.equal(h.rt.attach({ taskId }).details.attached, false, "no attach");
 	assert.match(h.rt.attach({ taskId }).text, /^No job with taskId/);
 	assert.match(h.rt.detail(taskId).text, /is a WebSocket watch: it has no job and no log/);

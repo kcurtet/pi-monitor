@@ -136,7 +136,7 @@ const MonitorStopParams = Type.Object(
  */
 export default function monitorExtension(pi: ExtensionAPI) {
 	let footer: FooterController | undefined;
-	const runtime = new MonitorRuntime({ deliver: (notice) => notify(pi, notice), onJobsChanged: () => footer?.refresh() });
+	const runtime = new MonitorRuntime({ deliver: (notice) => notify(pi, notice), sessionCwd: () => process.cwd(), onJobsChanged: () => footer?.refresh() });
 
 	pi.registerTool({
 		name: "monitor",
@@ -213,7 +213,11 @@ export default function monitorExtension(pi: ExtensionAPI) {
 		// The status API takes a plain string: each segment of the line carries its own tone through the theme
 		// (error = blocked, warning = stalled, dim otherwise). `ctx.ui.theme` is a getter, so a theme change applies.
 		footer = new FooterController({
-			render: () => formatFooter(runtime.footerJobs(), Date.now()),
+			render: () => {
+				// Scoped to this session's directory plus what this session touched; every other running job is one collapsed count.
+				const { jobs, elsewhere } = runtime.footerJobs();
+				return formatFooter(jobs, Date.now(), { elsewhere });
+			},
 			sink: {
 				set: (line) => ctx.ui.setStatus(STATUS_KEY, paintFooter(line, (tone, text) => ctx.ui.theme.fg(tone, text))),
 				clear: () => ctx.ui.setStatus(STATUS_KEY, undefined),

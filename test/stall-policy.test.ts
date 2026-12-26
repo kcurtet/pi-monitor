@@ -35,13 +35,13 @@ test("stallMs with a deadline: the flag is the watch's — it goes up while the 
 	h.start("sleep 30", { timeout_ms: 2_000, stallMs: 1_200, description: "server" });
 	const first = await waitFor(() => h.stalled()[0], "the stalled notice before the deadline");
 	assert.equal(stalledFlag(h), true, "up while the watch sees the silence");
-	assert.match(formatFooter(h.rt.footerJobs(), Date.now())!.text, /⚠ mon-1 server/);
+	assert.match(formatFooter(h.rt.footerJobs().jobs, Date.now())!.text, /⚠ mon-1 server/);
 	assert.match(h.rt.list().text, /^- mon-1 \[bash\] server — running \d+s, stalled, watch attached$/);
 	assert.ok(h.rt.lines()[0].includes(", stalled, watch attached ·"), `/monitors says it too: ${h.rt.lines()[0]}`);
 	const deadline = await waitFor(() => h.finals()[0], "the deadline notice");
 	assert.equal(deadline.reason, "deadline");
 	assert.equal(stalledFlag(h), false, "the flag went with the watch: nothing job-level remains");
-	assert.doesNotMatch(formatFooter(h.rt.footerJobs(), Date.now())!.text, /⚠/);
+	assert.doesNotMatch(formatFooter(h.rt.footerJobs().jobs, Date.now())!.text, /⚠/);
 	assert.match(h.rt.list().text, /^- mon-1 \[bash\] server — running \d+s, watch ended\(deadline\)$/, "no `stalled, watch ended(deadline)`");
 	assert.ok(h.rt.lines()[0].includes(", watch ended(deadline) ·") && !h.rt.lines()[0].includes("stalled"), h.rt.lines()[0]);
 	await sleep(1_500); // longer than stallMs
@@ -76,7 +76,7 @@ test("monitor_attach on a silent job starts a fresh stall window: not stalled at
 	appendFileSync(logPaths(h.dir, "mon-1").stdout, "heartbeat\n"); // output: the flag goes down…
 	await waitFor(() => (stalledFlag(h) ? undefined : true), "the flag to clear");
 	assert.match(h.rt.list().text, /^- mon-1 \[bash\] server — running \d+s, watch attached$/);
-	assert.doesNotMatch(formatFooter(h.rt.footerJobs(), Date.now())!.text, /⚠/);
+	assert.doesNotMatch(formatFooter(h.rt.footerJobs().jobs, Date.now())!.text, /⚠/);
 	await waitFor(() => h.notices.find((n) => !n.isFinal && n.reason === undefined && n.lines.includes("heartbeat")), "the line as an event");
 	await waitFor(() => h.stalled()[3], "a new stalled notice for the new silence after the output", 4_000); // …and the new silence raises it again
 	assert.equal(stalledFlag(h), true);

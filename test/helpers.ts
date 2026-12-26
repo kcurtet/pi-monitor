@@ -124,5 +124,5 @@ export async function waitGone(h: Harness, id = "mon-1"): Promise<void> {
 
 export const jobState = (h: Harness, id = "mon-1") => h.rt.jobs.get(id)!;
 /** The stalled flag as the runtime exposes it: the watch's (a policy), read through the footer source — the same the list and /monitors derive from. */
-export const stalledFlag = (h: Harness, id = "mon-1") => h.rt.footerJobs().find((job) => job.id === id)?.stalled ?? false;
+export const stalledFlag = (h: Harness, id = "mon-1") => h.rt.footerJobs().jobs.find((job) => job.id === id)?.stalled ?? false;
 
