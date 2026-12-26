@@ -70,29 +70,39 @@ test("AC (b): the first job shows the line at once; every tick re-renders (the e
 	assert.ok(!calls.includes("clear"));
 });
 
-test("the interval is unref'd (it never keeps the process alive) and a refresh after stop is harmless", async () => {
+test("the interval is unref'd (it never keeps the process alive) and a refresh after stop is harmless", () => {
+	// The seam returns the real timer with its `unref` spied, so that `c.stop()` really clears it (a fake wrapper would leak the interval until exit).
 	const { calls, sink } = recorder();
 	const original = globalThis.setInterval;
-	let timer: { unref?: () => void } | undefined;
+	const timers: ReturnType<typeof setInterval>[] = [];
 	let unreffed = false;
-	// The seam records the timer the controller creates (it looks the global up at call time).
 	globalThis.setInterval = ((fn: () => void, ms: number) => {
 		const t = original(fn, ms);
-		timer = { unref: () => {
+		const realUnref = t.unref.bind(t);
+		t.unref = () => {
 			unreffed = true;
-				t.unref();
-			} };
-		return timer as unknown as ReturnType<typeof setInterval>;
+			realUnref();
+			return t; // Node's unref() returns the timer
+		};
+		timers.push(t);
+		return t;
 	}) as unknown as typeof setInterval;
 	try {
 		const c = new FooterController({ render: () => LINE("x"), sink, intervalMs: 10 });
-		c.refresh();
-		assert.ok(unreffed, "unref() was called on the interval");
-		c.stop();
+		try {
+			c.refresh();
+			assert.equal(timers.length, 1);
+			assert.equal(unreffed, true, "unref() was called on the interval");
+			assert.equal(timers[0].hasRef(), false, "the real timer is unref'd");
+		} finally {
+			c.stop(); // whatever was asserted above, the real interval is cleared
+		}
+		assert.ok(calls.includes("clear"));
 		c.refresh();
 		assert.equal(c.active, true, "a refresh re-activates (a job started after a stop)");
 		c.stop();
 		assert.equal(c.active, false);
+		assert.equal(calls.filter((c) => c === "clear").length, 2, "each stop clears: the one in finally, the final one");
 	} finally {
 		globalThis.setInterval = original;
 	}
