@@ -28,10 +28,16 @@ export interface PolicyDefaults {
 	maxMs?: number;
 }
 
-/** `persistent` wins over `timeout_ms`; an absent deadline is the default; above the maximum it is clamped. */
+/**
+ * `persistent` wins over `timeout_ms`; an absent deadline is the default; above
+ * the maximum it is clamped. A deadline of 0 or less is treated as absent — it is
+ * only reachable from the Node runtime (pi's schema enforces `minimum: 1000`)
+ * and would otherwise arm no timer while reading as a non-persistent policy.
+ */
 export function resolveWatchPolicy(params: WatchPolicyParams, defaults: PolicyDefaults = {}): WatchPolicy {
 	if (params.persistent === true) return { timeoutMs: 0, persistent: true };
 	const maxMs = defaults.maxMs ?? MAX_TIMEOUT_MS;
-	const timeoutMs = Math.min(params.timeout_ms ?? defaults.defaultMs ?? DEFAULT_TIMEOUT_MS, maxMs);
+	const requested = params.timeout_ms;
+	const timeoutMs = Math.min(requested !== undefined && requested > 0 ? requested : (defaults.defaultMs ?? DEFAULT_TIMEOUT_MS), maxMs);
 	return { timeoutMs, persistent: false };
 }
