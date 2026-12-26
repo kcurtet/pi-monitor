@@ -4,8 +4,12 @@
  */
 
 export const DEFAULT_TIMEOUT_MS = 10 * 60_000; // 10 min
-/** Ends the watch only (the job keeps running). The job TTL of the durable-registry ticket will bound it. */
+/** Ends the watch only (the job keeps running); a job's deadline is further clamped to the job's TTL. */
 export const MAX_TIMEOUT_MS = 24 * 60 * 60_000; // 24 h
+/** Job TTL (spec R3, D1): a job is killed this long after its start — the zombie guard, since jobs outlive pi. */
+export const DEFAULT_TTL_MS = 24 * 60 * 60_000; // 24 h
+export const MIN_TTL_MS = 60_000; // 1 min
+export const MAX_TTL_MS = 7 * 24 * 60 * 60_000; // 7 days
 export const FLUSH_INTERVAL_MS = 2_000; // debounce: an events notice goes out this long after the last new line
 export const MAX_WAIT_MS = 30_000; // … or at most this long after the first pending one, so a continuous stream still notifies
 export const MAX_EVENTS_PER_NOTICE = 15;
@@ -26,6 +30,23 @@ export interface QuietPolicyParams {
 export interface WatchPolicyParams extends QuietPolicyParams {
 	timeout_ms?: number;
 	persistent?: boolean;
+}
+
+/** `monitor`'s `ttl_ms` (spec R3, D11): the job's TTL from its start. */
+export interface TtlParams {
+	ttl_ms?: number;
+}
+
+/**
+ * The job's TTL: `ttl_ms` when given (1 min – 7 days, else a tool error like
+ * an out-of-range `timeout_ms`), the default 24 h when absent.
+ */
+export function resolveTtlMs(ttl_ms: number | undefined): number {
+	if (ttl_ms === undefined) return DEFAULT_TTL_MS;
+	if (!Number.isFinite(ttl_ms) || ttl_ms < MIN_TTL_MS || ttl_ms > MAX_TTL_MS) {
+		throw new Error(`ttl_ms must be between ${MIN_TTL_MS} and ${MAX_TTL_MS} ms (1 min – 7 days); got ${JSON.stringify(ttl_ms)}.`);
+	}
+	return ttl_ms;
 }
 
 /** The resolved quiet part of a policy. */

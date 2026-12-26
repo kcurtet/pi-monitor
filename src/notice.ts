@@ -9,6 +9,8 @@ import { questionText } from "./blocked.ts";
 import type { JobExit } from "./jobs.ts";
 import type { LogPaths } from "./paths.ts";
 import { MAX_EVENTS_PER_NOTICE, MAX_LINE_LENGTH } from "./policy.ts";
+import { formatElapsed } from "./footer.ts";
+import { expiresAt } from "./registry-file.ts";
 import { formatJobState, type JobStateView } from "./registry.ts";
 
 /** Running totals reported in a notice. */
@@ -96,6 +98,7 @@ export function formatFinalNotice(watch: NoticeView, lines: string[], reason: st
 
 /** Why a watched process ended, as worded in the final notice. */
 export function exitReason(code: number | null, signal: string | null): string {
+	if (code === null && signal === null) return "exited (unknown)";
 	return code === 0 ? "exited cleanly" : `exited (${signal ?? `code ${code}`})`;
 }
 
@@ -170,6 +173,40 @@ export interface EndedJobView extends JobStateView {
 	id: string;
 	description: string;
 	logs: LogPaths;
+}
+
+/** A job the `detached-jobs` notice names: the list-line fields plus when it expires (running) and its logs. */
+export interface DetachedJobView extends EndedJobView {
+	ttlMs?: number;
+}
+
+const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`;
+
+/**
+ * The informational `detached-jobs` notice of a session start (spec R3, D2):
+ * the jobs still running from earlier pi sessions — unwatched, with the
+ * `monitor_attach` hint — and the ones that ended since the last shutdown,
+ * with their exit and where their logs are. undefined when there is nothing
+ * to list (then no notice is sent). It triggers no turn: the glue queues it
+ * for the next prompt.
+ */
+export function formatDetachedJobs(running: readonly DetachedJobView[], ended: readonly DetachedJobView[], now: number): string | undefined {
+	if (running.length === 0 && ended.length === 0) return undefined;
+	const out = [`[pi-monitor] ${plural(running.length, "job")} from an earlier pi session ${running.length === 1 ? "is" : "are"} still running, unwatched; ${plural(ended.length, "job")} ended since the last shutdown.`];
+	if (running.length > 0) {
+		out.push("Still running (not watched again — their logs keep growing):");
+		for (const job of running) {
+			const left = expiresAt(job) - now;
+			out.push(`- ${job.id} ${job.description} — ${formatJobState(job, now)}, expires in ${formatElapsed(left)} · monitor_attach({"taskId": "${job.id}"}) to watch it again, monitor_stop to end it`);
+		}
+	}
+	if (ended.length > 0) {
+		out.push("Ended since the last shutdown:");
+		for (const job of ended) {
+			out.push(`- ${job.id} ${job.description} — ${formatJobState(job, now)} · logs: ${job.logs.stdout} (stderr: ${job.logs.stderr}); monitor_attach("${job.id}") for its last lines`);
+		}
+	}
+	return out.join("\n");
 }
 
 /** `monitor_attach` on an ended job: its exit, then the last lines of both logs (stderr tagged). */

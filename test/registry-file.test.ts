@@ -1,0 +1,134 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { notBlocked } from "../src/blocked.ts";
+import type { JobRecord } from "../src/jobs.ts";
+import { formatDetachedJobs } from "../src/notice.ts";
+import { logPaths } from "../src/paths.ts";
+import { DEFAULT_TTL_MS, resolveWatchPolicy } from "../src/policy.ts";
+import { expiresAt, isPastTtl, merge, parse, prunable, REGISTRY_VERSION, serialise, type RegistryFile } from "../src/registry-file.ts";
+
+/**
+ * The registry file (pure): the jobs of the in-memory registry as versioned
+ * JSON text, parsed back, and merged record by record — the last writer of a
+ * record wins, a job another session added is never lost.
+ */
+
+const T0 = 1_700_000_000_000;
+
+function record(id: string, overrides: Partial<JobRecord> = {}): JobRecord {
+	return {
+		id,
+		description: `job ${id}`,
+		command: "sleep 30",
+		cwd: "/tmp",
+		pid: 100,
+		pgid: 100,
+		startedAt: T0,
+		state: "running",
+		exit: undefined,
+		endedAt: undefined,
+		logs: logPaths("/logs", id),
+		policy: resolveWatchPolicy({}),
+		blocked: notBlocked(),
+		watch: { status: "attached" },
+		ttlMs: DEFAULT_TTL_MS,
+		updatedAt: T0,
+		...overrides,
+	};
+}
+
+const empty = (): RegistryFile => ({ version: REGISTRY_VERSION, lastShutdownAt: null, nextId: 1, jobs: [] });
+
+test("AC (a) pure: serialise → parse round-trips the registry — the RegExp policy as its source, recompiled on load", () => {
+	const file: RegistryFile = {
+		version: REGISTRY_VERSION,
+		lastShutdownAt: T0 + 5_000,
+		nextId: 3,
+		jobs: [
+			record("mon-1", { policy: resolveWatchPolicy({ notifyOn: "^ERR", persistent: true, stallMs: 2000 }), blocked: { blocked: true, question: "Q?" } }),
+			record("mon-2", { state: "killed", killReason: "ttl", exit: { code: null, signal: "SIGTERM" }, endedAt: T0 + 60_000, updatedAt: T0 + 60_000, watch: { status: "ended", reason: "detached" } }),
+		],
+	};
+	const text = serialise(file);
+	const stored = JSON.parse(text) as { version: number; jobs: { policy: { notifyOn?: string } }[] };
+	assert.equal(stored.version, 1);
+	assert.equal(stored.jobs[0].policy.notifyOn, "^ERR", "the RegExp travels as its source (JSON has no RegExp)");
+	assert.equal(stored.jobs[1].policy.notifyOn, undefined);
+	const back = parse(text)!;
+	const { notifyOn: source, ...expectedPolicy } = file.jobs[0].policy;
+	const { notifyOn: recompiled, ...actualPolicy } = back.jobs[0].policy;
+	assert.equal(recompiled instanceof RegExp, true);
+	assert.equal(recompiled!.source, source!.source, "the RegExp is back from its source");
+	assert.equal(recompiled!.flags, "", "no flags");
+	assert.equal(recompiled!.test("ERR here"), true);
+	assert.deepEqual(actualPolicy, expectedPolicy);
+	const rest = (job: JobRecord) => {
+		const copy = { ...job } as Partial<JobRecord>;
+		delete copy.policy;
+		return JSON.parse(JSON.stringify(copy));
+	};
+	assert.deepEqual(rest(back.jobs[0]), rest(file.jobs[0]), "every other field survives (undefined ones dropped by JSON)");
+	assert.deepEqual(rest(back.jobs[1]), rest(file.jobs[1]), "the killed(ttl) record with its detached watch survives as is");
+	assert.deepEqual({ ...back.jobs[1].policy, notifyOn: undefined }, file.jobs[1].policy);
+	assert.deepEqual({ ...back, jobs: [] }, { ...file, jobs: [] });
+});
+
+test("AC (c) pure: a corrupt registry file parses to undefined (an empty registry) — garbage, truncated JSON, a wrong version, a non-object", () => {
+	for (const text of ["", "{not json", '{"version":1,"jobs":[{"id":"mon-1"', '{"version":2,"lastShutdownAt":null,"nextId":1,"jobs":[]}', "[]", "null", '{"version":1}']) {
+		assert.equal(parse(text), undefined, text);
+	}
+});
+
+test("registry file: malformed job entries are dropped, well-formed ones beside them are kept (a damaged file never crashes the session)", () => {
+	const good = record("mon-2");
+	const text = JSON.stringify({ version: 1, lastShutdownAt: null, nextId: 1, jobs: [{ id: "mon-1", state: "bogus" }, good, { nope: true }] });
+	const back = parse(text)!;
+	assert.deepEqual(back.jobs.map((job) => job.id), ["mon-2"]);
+});
+
+test("AC (i) pure: merge by id — the record with the higher updatedAt wins; a job only on one side is kept; nextId and lastShutdownAt are the maxima", () => {
+	const onDisk = { ...empty(), lastShutdownAt: T0 + 100, nextId: 5, jobs: [record("mon-1", { updatedAt: T0 + 10, description: "disk newer" }), record("mon-2", { state: "exited", exit: { code: 0, signal: null }, endedAt: T0 + 50, updatedAt: T0 + 50 }), record("mon-3", { updatedAt: T0 })] };
+	const memory: RegistryFile = { ...empty(), lastShutdownAt: null, nextId: 2, jobs: [record("mon-1", { updatedAt: T0 + 5, description: "memory older" }), record("mon-3", { updatedAt: T0 + 7, state: "killed", killReason: "stopped", endedAt: T0 + 7 }), record("mon-4")] };
+	const merged = merge(onDisk, memory);
+	assert.deepEqual(merged.jobs.map((job) => job.id).sort(), ["mon-1", "mon-2", "mon-3", "mon-4"]);
+	assert.equal(merged.jobs.find((job) => job.id === "mon-1")!.description, "disk newer", "the disk's newer record wins");
+	assert.equal(merged.jobs.find((job) => job.id === "mon-3")!.state, "killed", "the memory's newer record wins");
+	assert.equal(merged.jobs.find((job) => job.id === "mon-2")!.state, "exited", "a job only on disk is never lost");
+	assert.equal(merged.jobs.find((job) => job.id === "mon-4")!.state, "running", "a job only in memory is never lost");
+	assert.equal(merged.nextId, 5);
+	assert.equal(merged.lastShutdownAt, T0 + 100);
+	// Equal stamps: the one being saved (memory) is the reference.
+	const tie = merge({ ...empty(), jobs: [record("mon-1", { updatedAt: T0, description: "disk" })] }, { ...empty(), jobs: [record("mon-1", { updatedAt: T0, description: "memory" })] });
+	assert.equal(tie.jobs[0].description, "memory");
+});
+
+test("AC (f) pure: expiresAt is startedAt + ttlMs (the default 24 h when a record has none); isPastTtl at the expiry instant; prunable = terminal and ended more than 24 h ago", () => {
+	const job = record("mon-1", { ttlMs: 60_000 });
+	assert.equal(expiresAt(job), T0 + 60_000);
+	assert.equal(isPastTtl(job, T0 + 59_999), false);
+	assert.equal(isPastTtl(job, T0 + 60_000), true);
+	assert.equal(expiresAt(record("mon-2", { ttlMs: undefined })), T0 + DEFAULT_TTL_MS, "a record without a ttl (older file) expires after the default");
+	assert.equal(isPastTtl(record("mon-3", { state: "killed" }), T0 + DEFAULT_TTL_MS + 1), false, "a terminal job has no TTL to expire");
+	const ended = record("mon-4", { state: "exited", exit: { code: 0, signal: null }, endedAt: T0 });
+	const day = 24 * 3_600_000;
+	assert.deepEqual(prunable([ended, record("mon-5")], T0 + day + 1).map((job) => job.id), ["mon-4"]);
+	assert.deepEqual(prunable([ended], T0 + day), [], "exactly 24 h is not older than 24 h");
+});
+
+test("detached-jobs notice: lists the jobs still running (elapsed, time to expiry, the monitor_attach hint) and the ones ended since the shutdown (exit, log hint); nothing to list → undefined", () => {
+	const running = record("mon-1", { description: "smoke", ttlMs: 3_600_000 });
+	const ended = record("mon-2", { description: "build", state: "exited", exit: { code: 3, signal: null }, endedAt: T0 + 4_000, watch: { status: "ended", reason: "detached" } });
+	const unknown = record("mon-3", { description: "orphan", state: "exited", exit: { code: null, signal: null }, endedAt: T0 + 9_000 });
+	const text = formatDetachedJobs([running], [ended, unknown], T0 + 12_000)!;
+	const lines = text.split("\n");
+	assert.equal(lines[0], "[pi-monitor] 1 job from an earlier pi session is still running, unwatched; 2 jobs ended since the last shutdown.");
+	assert.equal(lines[1], "Still running (not watched again — their logs keep growing):");
+	assert.equal(lines[2], "- mon-1 smoke — running 12s, expires in 59m 48s · monitor_attach({\"taskId\": \"mon-1\"}) to watch it again, monitor_stop to end it");
+	assert.equal(lines[3], "Ended since the last shutdown:");
+	assert.match(lines[4], /^- mon-2 build — exit 3 after 4s · logs: \/logs\/mon-2\.stdout\.log \(stderr: \/logs\/mon-2\.stderr\.log\); monitor_attach\("mon-2"\) for its last lines$/);
+	assert.match(lines[5], /^- mon-3 orphan — exit unknown after 9s · logs: /);
+	assert.equal(formatDetachedJobs([], [], T0), undefined, "nothing to list → no notice");
+	assert.match(formatDetachedJobs([running], [], T0)!, /^- mon-1 smoke — running 0s/m);
+	assert.doesNotMatch(formatDetachedJobs([], [ended], T0)!, /Still running/);
+});
