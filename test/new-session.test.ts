@@ -240,3 +240,12 @@ test("after /new the TTL timer is armed by the new session: a job started there 
 		await a.shutdown();
 	}
 });
+
+test("README: /new, /resume and /fork are documented as session switches — the jobs stay and the new session works as on startup", () => {
+	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+	const section = readme.slice(readme.indexOf("## What happens across restarts"), readme.indexOf("## Development"));
+	assert.match(section, /`\/new`, `\/resume` and `\/fork` switch sessions — the jobs stay, and the extension starts afresh\./);
+	assert.match(section, /new runtime of the extension, exactly as a restart would: its `session_start` reconciles the registry/);
+	assert.match(section, /a job you start after the switch is recorded in `jobs\.json` like any other \(running, then `exited` or `killed\(ttl\)`; its TTL timer is armed\)/);
+	assert.match(section, /nothing of it is delivered to the new session/);
+});
