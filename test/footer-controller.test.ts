@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { type FooterLine, type FooterTone } from "../src/footer.ts";
+import { formatFooter, type FooterJob, type FooterLine, type FooterTone } from "../src/footer.ts";
 import { FooterController, type FooterSink } from "../src/footer-controller.ts";
 
 /**
@@ -138,6 +138,44 @@ test("a sink that throws in a tick never reaches uncaughtException (pi exits the
 		assert.equal(c.active, false);
 	} finally {
 		process.removeListener("uncaughtException", trap);
+	}
+});
+
+test("AC (a) again: when the last job leaves the source, refresh() clears the status and stops the timer (no tick afterwards); a job coming back re-arms it", async () => {
+	// With the real formatter as the source: an empty job list is "nothing to show".
+	const { calls, sink } = recorder();
+	const job: FooterJob = { id: "mon-1", description: "build", startedAt: 0, endedAt: undefined, state: "running", exit: undefined, blocked: false, stalled: false };
+	let jobs: FooterJob[] = [job];
+	let renders = 0;
+	const cleared: unknown[] = [];
+	const original = globalThis.clearInterval;
+	globalThis.clearInterval = ((timer: unknown) => {
+		cleared.push(timer);
+		original(timer as Parameters<typeof clearInterval>[0]);
+	}) as typeof clearInterval;
+	try {
+		const c = new FooterController({ render: () => (renders++, formatFooter(jobs, 0)), sink, intervalMs: 10 });
+		c.refresh();
+		assert.equal(calls[0], "set monitor 1 running · mon-1 build 0s");
+		assert.equal(c.active, true);
+
+		const rendersBefore = renders;
+		jobs = [];
+		c.refresh();
+		assert.deepEqual(calls, ["set monitor 1 running · mon-1 build 0s", "clear"], "cleared once");
+		assert.equal(c.active, false);
+		assert.equal(cleared.length, 1, "the interval was cleared");
+		await sleep(80);
+		assert.equal(renders, rendersBefore + 1, "no tick after the clear: the timer is gone");
+
+		jobs = [job];
+		c.refresh();
+		assert.equal(c.active, true);
+		await until(() => renders >= rendersBefore + 4, "the ticks again");
+		assert.equal(calls.at(-1), "set monitor 1 running · mon-1 build 0s");
+		c.stop();
+	} finally {
+		globalThis.clearInterval = original;
 	}
 });
 
