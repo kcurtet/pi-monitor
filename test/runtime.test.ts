@@ -89,9 +89,10 @@ async function waitGroupGone(pgid: number, ms = 6_000): Promise<void> {
 
 test("AC (b): on a job whose watch ended at the deadline, monitor_attach delivers its new output again and a second deadline behaves the same way", { timeout: 20_000 }, async () => {
 	const h = harness();
-	const started = h.start(TICKER, { timeout_ms: 1_200 });
+	// t2 is written 1.0 s after the start: a 1.5 s deadline leaves it 500 ms to reach the disk.
+	const started = h.start(TICKER, { timeout_ms: 1_500 });
 	const id = started.details.taskId;
-	assert.match(started.text, /^Monitor started \(task mon-1, command, watch ends in 1s unless the job exits first — the job itself keeps running\)\. Logs: .*mon-1\.stdout\.log \(stderr: .*mon-1\.stderr\.log\)\./);
+	assert.match(started.text, /^Monitor started \(task mon-1, command, watch ends in 2s unless the job exits first — the job itself keeps running\)\. Logs: .*mon-1\.stdout\.log \(stderr: .*mon-1\.stderr\.log\)\./);
 	const first = await waitFor(() => h.finals().find((n) => n.reason === "deadline"), "the first deadline notice");
 	const pgid = h.rt.jobs.get(id)!.pgid;
 	assert.equal(groupAlive(pgid), true, "the job survived its watch's deadline");
@@ -100,7 +101,8 @@ test("AC (b): on a job whose watch ended at the deadline, monitor_attach deliver
 	const seenBefore = h.notices.length;
 	const linesBefore = h.notices.flatMap((n) => n.lines);
 
-	const attached = h.rt.attach({ taskId: id, timeout_ms: 1_500 });
+	// t3 comes at 2.0 s and t4 at 3.0 s: attached at ~1.5 s with a 1.2 s watch, its deadline (2.7 s) sits 700 ms after t3 and 1.3 s before the job ends.
+	const attached = h.rt.attach({ taskId: id, timeout_ms: 1_200 });
 	assert.equal(attached.details.attached, true);
 	assert.match(attached.text, /^Attached to job mon-1 \(desc, running \d+s\): its new output from now on is delivered as events/);
 	assert.match(h.rt.list().text, /, watch attached$/);
@@ -128,7 +130,8 @@ test("AC (b): on a job whose watch ended at the deadline, monitor_attach deliver
 
 test("AC (c): a job that exited while unwatched → monitor_attach returns the exit code and the last lines, and no watch is created", { timeout: 20_000 }, async () => {
 	const h = harness();
-	h.start("sleep 0.4; echo done; echo err >&2", { timeout_ms: 300 }); // outlives its watch
+	// 250 ms deadline, job of 600 ms: the watch ends 350 ms before the job, on a loaded machine too.
+	h.start("sleep 0.6; echo done; echo err >&2", { timeout_ms: 250 }); // outlives its watch
 	const deadline = await waitFor(() => h.finals()[0], "the deadline notice");
 	assert.equal(deadline.reason, "deadline");
 	await waitFor(() => (h.rt.jobs.get("mon-1")!.state === "exited" ? true : undefined), "the job to exit unwatched");
