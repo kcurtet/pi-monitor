@@ -6,179 +6,84 @@
  * the watch). The tool returns immediately with a taskId; events are delivered
  * later as custom messages that trigger a turn when the agent is idle.
  *
- * Expiry / process exit send one final notification. `monitor_stop` kills a
- * watch, `monitor_list` lists running watches.
+ * A command runs as the leader of its own process group with its output appended
+ * to two log files under pi's agent dir; notices are produced by tailing those
+ * files and name them. Expiry / process exit send one final notification.
+ * `monitor_stop` kills the whole group, `monitor_list` lists running watches.
  *
- * Layout: this file is the pi-facing glue (tool registration, spawning, timers,
- * the `/monitors` command, the session hook). Logic that needs no pi runtime
- * lives in ./src as pure modules covered by `node --test`.
+ * Layout: this file is the pi-facing glue (tool registration, the `/monitors`
+ * command, the session hook, notice delivery). Everything else lives in ./src
+ * as Node-only modules covered by `node --test` with real processes.
  */
 
-import { spawn, type ChildProcess } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-import { EventBuffer } from "./src/event-buffer.ts";
-import { exitReason, formatEventsNotice, formatFinalNotice, type NoticeStats } from "./src/notice.ts";
-import { DEFAULT_TIMEOUT_MS, FLUSH_INTERVAL_MS, MAX_TIMEOUT_MS } from "./src/policy.ts";
+import { createBashWatch, type BashWatch } from "./src/bash-watch.ts";
+import { renderNotice } from "./src/notice.ts";
+import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS } from "./src/policy.ts";
+import { WatchRegistry, formatMonitorList, formatMonitorsLine, monitorListDetails } from "./src/registry.ts";
 import { createTaskIdAssigner } from "./src/task-id.ts";
+import { WatchCore, type Notice } from "./src/watch-core.ts";
 
 interface Watch {
-	id: string;
-	description: string;
-	kind: "bash" | "ws";
-	startedAt: number;
-	child?: ChildProcess;
+	core: WatchCore;
+	bash?: BashWatch;
 	ws?: WebSocket;
-	timeoutId?: ReturnType<typeof setTimeout>;
-	events: EventBuffer;
-	closed: boolean;
-	flushTimer?: ReturnType<typeof setTimeout>;
 }
 
 let pi: ExtensionAPI;
-let watches = new Map<string, Watch>();
+const registry = new WatchRegistry<Watch>();
 const taskId = createTaskIdAssigner();
 
 /** Format and deliver a notification to the agent (triggers a turn when idle). */
-function notify(watch: Watch, lines: string[], isFinal: boolean, finalReason?: string): void {
-	const stats: NoticeStats = { eventCount: watch.events.eventCount, dropped: watch.events.dropped };
-	const content = isFinal
-		? formatFinalNotice(watch.id, watch.description, lines, stats, finalReason, watch.startedAt, Date.now())
-		: formatEventsNotice(watch.id, watch.description, lines, stats);
+function notify(notice: Notice): void {
+	const { watch, lines, isFinal, reason } = notice;
+	const content = renderNotice(watch, lines, isFinal, reason);
 	pi.sendMessage(
 		{
 			customType: "monitor-event",
 			content,
 			display: true,
-			details: { taskId: watch.id, description: watch.description, isFinal, reason: finalReason ?? null },
+			details: { taskId: watch.id, description: watch.description, isFinal, reason: reason ?? null },
 		},
 		{ triggerTurn: true },
 	);
 }
 
-function flush(watch: Watch): void {
-	if (watch.flushTimer) {
-		clearTimeout(watch.flushTimer);
-		watch.flushTimer = undefined;
-	}
-	if (watch.closed || watch.events.pending.length === 0) return;
-	const lines = watch.events.drain();
-	notify(watch, lines, false);
-	scheduleFlush(watch);
+function forget(core: WatchCore): void {
+	registry.remove(core.id);
 }
 
-function scheduleFlush(watch: Watch): void {
-	if (watch.closed || watch.flushTimer) return;
-	watch.flushTimer = setTimeout(() => flush(watch), FLUSH_INTERVAL_MS);
-	watch.flushTimer.unref?.();
+function startBashWatch(id: string, command: string, description: string, timeoutMs: number): Watch {
+	const bash = createBashWatch({ id, description, command, timeoutMs, deliver: notify, onEnded: forget });
+	return { core: bash.core, bash };
 }
 
-function pushEvent(watch: Watch, line: string): void {
-	watch.events.push(line);
-	scheduleFlush(watch);
-}
-
-function finalize(watch: Watch, reason: string): void {
-	if (watch.closed) return;
-	watch.closed = true;
-	if (watch.timeoutId) clearTimeout(watch.timeoutId);
-	if (watch.flushTimer) clearTimeout(watch.flushTimer);
-	const lines = watch.events.drain();
-	if (lines.length > 0 || watch.events.eventCount > 0 || reason !== "stopped") {
-		notify(watch, lines, true, reason);
-	}
-	watches.delete(watch.id);
-}
-
-function killWatch(watch: Watch): void {
-	watch.child?.kill("SIGTERM");
-	setTimeout(() => watch.child?.kill("SIGKILL"), 5_000).unref?.();
-	try {
-		watch.ws?.close();
-	} catch {
-		// already closed
-	}
-}
-
-function startBashWatch(command: string, description: string, timeoutMs: number, persistent: boolean): Watch {
-	const watch: Watch = {
-		id: taskId(),
-		description,
-		kind: "bash",
-		startedAt: Date.now(),
-		events: new EventBuffer(),
-		closed: false,
-	};
-	const child = spawn(command, { shell: true, stdio: ["ignore", "pipe", "pipe"] });
-	watch.child = child;
-	let stdoutBuf = "";
-	child.stdout?.setEncoding("utf8");
-	child.stdout?.on("data", (chunk: string) => {
-		stdoutBuf += chunk;
-		let idx: number;
-		while ((idx = stdoutBuf.indexOf("\n")) >= 0) {
-			const line = stdoutBuf.slice(0, idx).replace(/\r$/, "");
-			stdoutBuf = stdoutBuf.slice(idx + 1);
-			if (line.trim()) pushEvent(watch, line);
-		}
-	});
-	let stderrBuf = "";
-	child.stderr?.setEncoding("utf8");
-	child.stderr?.on("data", (chunk: string) => {
-		stderrBuf += chunk;
-		let idx: number;
-		while ((idx = stderrBuf.indexOf("\n")) >= 0) {
-			const line = stderrBuf.slice(0, idx).replace(/\r$/, "");
-			stderrBuf = stderrBuf.slice(idx + 1);
-			if (line.trim()) pushEvent(watch, `[stderr] ${line}`);
-		}
-	});
-	child.on("error", (err) => {
-		pushEvent(watch, `[spawn error] ${err.message}`);
-		finalize(watch, "error");
-	});
-	child.on("close", (code, signal) => {
-		if (stdoutBuf.trim()) pushEvent(watch, stdoutBuf.trim());
-		finalize(watch, exitReason(code, signal));
-	});
-	if (!persistent) {
-		watch.timeoutId = setTimeout(() => {
-			killWatch(watch);
-			finalize(watch, "timeout");
-		}, timeoutMs);
-		watch.timeoutId.unref?.();
-	}
-	return watch;
-}
-
-function startWsWatch(url: string, description: string, timeoutMs: number, persistent: boolean): Watch {
-	const watch: Watch = {
-		id: taskId(),
-		description,
-		kind: "ws",
-		startedAt: Date.now(),
-		events: new EventBuffer(),
-		closed: false,
-	};
+function startWsWatch(id: string, url: string, description: string, timeoutMs: number): Watch {
+	const core = new WatchCore({ id, description, kind: "ws", deliver: notify, onEnded: forget });
 	const ws = new WebSocket(url);
-	watch.ws = ws;
 	ws.addEventListener("message", (ev) => {
 		const text = typeof ev.data === "string" ? ev.data : "[binary frame]";
 		for (const line of text.split("\n")) {
-			if (line.trim()) pushEvent(watch, line);
+			if (line.trim()) core.push(line);
 		}
 	});
-	ws.addEventListener("close", () => finalize(watch, "socket closed"));
-	ws.addEventListener("error", () => pushEvent(watch, "[socket error]"));
-	if (!persistent) {
-		watch.timeoutId = setTimeout(() => {
-			killWatch(watch);
-			finalize(watch, "timeout");
-		}, timeoutMs);
-		watch.timeoutId.unref?.();
+	ws.addEventListener("close", () => core.finalize("socket closed"));
+	ws.addEventListener("error", () => core.push("[socket error]"));
+	core.armDeadline(timeoutMs, () => {
+		closeSocket(ws);
+		core.finalize("timeout");
+	});
+	return { core, ws };
+}
+
+function closeSocket(ws: WebSocket | undefined): void {
+	try {
+		ws?.close();
+	} catch {
+		// already closed
 	}
-	return watch;
 }
 
 const MonitorParams = Type.Object(
@@ -239,16 +144,17 @@ export default function monitorExtension(api: ExtensionAPI) {
 			}
 			const persistent = params.persistent === true;
 			const timeoutMs = persistent ? 0 : Math.min(params.timeout_ms ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
+			const id = taskId();
 			const watch = params.command !== undefined
-				? startBashWatch(params.command, params.description, timeoutMs, persistent)
-				: startWsWatch(params.ws!, params.description, timeoutMs, persistent);
-			watches.set(watch.id, watch);
+				? startBashWatch(id, params.command, params.description, timeoutMs)
+				: startWsWatch(id, params.ws!, params.description, timeoutMs);
+			registry.add(watch);
 			const expiry = persistent ? "persistent — runs until monitor_stop or session end" : `expires in ${Math.round(timeoutMs / 1000)}s unless the source ends first`;
 			return {
 				content: [{ type: "text", text:
-					`Monitor started (task ${watch.id}, ${params.command !== undefined ? "command" : "websocket"}, ${expiry}). ` +
+					`Monitor started (task ${watch.core.id}, ${params.command !== undefined ? "command" : "websocket"}, ${expiry}). ` +
 					"You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply." }],
-				details: { taskId: watch.id, kind: watch.kind, timeoutMs, persistent, description: watch.description },
+				details: { taskId: watch.core.id, kind: watch.core.kind, timeoutMs, persistent, description: watch.core.description },
 			};
 		},
 	});
@@ -260,13 +166,14 @@ export default function monitorExtension(api: ExtensionAPI) {
 		parameters: MonitorStopParams,
 		annotations: { destructiveHint: false },
 		execute: async (_id, params) => {
-			const watch = watches.get(params.taskId);
+			const watch = registry.get(params.taskId);
 			if (!watch) {
 				return { content: [{ type: "text", text: `No running monitor with taskId ${params.taskId}. Use monitor_list to see running watches.` }], details: undefined };
 			}
-			killWatch(watch);
-			finalize(watch, "stopped");
-			return { content: [{ type: "text", text: `Monitor ${params.taskId} (${watch.description}) stopped. ${watch.events.eventCount} events total.` }], details: { stopped: params.taskId } };
+			watch.bash?.stop();
+			closeSocket(watch.ws);
+			watch.core.finalize("stopped");
+			return { content: [{ type: "text", text: `Monitor ${params.taskId} (${watch.core.description}) stopped. ${watch.core.events.eventCount} events total.` }], details: { stopped: params.taskId } };
 		},
 	});
 
@@ -277,41 +184,29 @@ export default function monitorExtension(api: ExtensionAPI) {
 		parameters: Type.Object({}, { $id: "MonitorListParams" }),
 		annotations: { readOnlyHint: true },
 		execute: async () => {
-			if (watches.size === 0) {
-				return { content: [{ type: "text", text: "No running monitors." }], details: { watches: [] } };
-			}
-			const list = [...watches.values()].map((w) => ({
-				taskId: w.id,
-				description: w.description,
-				kind: w.kind,
-				secondsRunning: Math.round((Date.now() - w.startedAt) / 1000),
-				events: w.events.eventCount,
-			}));
-			const text = list.map((w) => `- ${w.taskId} [${w.kind}] ${w.description} — ${w.events} events, running ${w.secondsRunning}s`).join("\n");
-			return { content: [{ type: "text", text }], details: { watches: list } };
+			const list = registry.list().map((w) => w.core);
+			return { content: [{ type: "text", text: formatMonitorList(list) }], details: { watches: monitorListDetails(list) } };
 		},
 	});
 
 	pi.registerCommand("monitors", {
 		description: "List running monitors",
 		handler: async (_args, ctx) => {
-			if (watches.size === 0) {
+			const list = registry.list();
+			if (list.length === 0) {
 				ctx.ui.notify("No running monitors", "info");
 				return;
 			}
-			for (const w of watches.values()) {
-				ctx.ui.notify(`${w.id} [${w.kind}] ${w.description} — ${w.events.eventCount} events, ${Math.round((Date.now() - w.startedAt) / 1000)}s`, "info");
-			}
+			for (const w of list) ctx.ui.notify(formatMonitorsLine(w.core), "info");
 		},
 	});
 
 	pi.on("session_shutdown", async () => {
-		for (const w of watches.values()) {
-			w.closed = true; // suppress final notification on shutdown
-			if (w.timeoutId) clearTimeout(w.timeoutId);
-			if (w.flushTimer) clearTimeout(w.flushTimer);
-			killWatch(w);
+		for (const watch of registry.list()) {
+			watch.core.dispose(); // suppress final notification on shutdown
+			if (watch.bash) watch.bash.dispose();
+			else closeSocket(watch.ws);
 		}
-		watches = new Map();
+		registry.clear();
 	});
 }
