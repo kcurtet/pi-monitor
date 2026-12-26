@@ -31,3 +31,34 @@ test("EventBuffer: pending lines are capped (drop-oldest) and every dropped line
 	assert.equal(buffer.dropped, overflow);
 	assert.equal(buffer.eventCount, total, "dropped lines still count as events");
 });
+
+test("AC (c) pure: a kept line (a ::monitor-blocked:: marker) is never dropped by the overflow cap — the cap evicts the oldest ordinary line instead", () => {
+	const buffer = new EventBuffer();
+	for (let i = 1; i <= MAX_PENDING; i++) buffer.push(`line ${i}`); // full
+	buffer.push("::monitor-blocked:: Deploy to prod? [y/n]", true);
+	assert.equal(buffer.pending.length, MAX_PENDING, "the cap holds");
+	assert.equal(buffer.pending[0], "line 2", "the oldest ordinary line went, not the marker");
+	assert.equal(buffer.dropped, 1);
+
+	for (let i = 1; i <= 50; i++) buffer.push(`after ${i}`);
+	assert.equal(buffer.dropped, 51, "each overflow evicts one ordinary line");
+	assert.equal(buffer.pending.length, MAX_PENDING);
+	assert.ok(buffer.pending.includes("::monitor-blocked:: Deploy to prod? [y/n]"), "the marker survives the overflow");
+	assert.equal(buffer.pending[0], "line 52");
+	assert.equal(buffer.pending[148], "line 200");
+	assert.equal(buffer.pending[149], "::monitor-blocked:: Deploy to prod? [y/n]", "the marker sits where it was pushed, after the surviving ordinary lines");
+	assert.equal(buffer.pending[150], "after 1");
+	assert.equal(buffer.eventCount, MAX_PENDING + 51);
+	assert.deepEqual(buffer.drain().slice(149, 151), ["::monitor-blocked:: Deploy to prod? [y/n]", "after 1"], "drain still returns plain lines");
+
+	assert.deepEqual(buffer.pending, []);
+	assert.equal(buffer.dropped, 51, "a drained buffer starts over; totals are kept");
+});
+
+test("EventBuffer: when every pending line is kept the cap still holds — the oldest kept line goes", () => {
+	const buffer = new EventBuffer();
+	for (let i = 1; i <= MAX_PENDING + 1; i++) buffer.push(`kept ${i}`, true);
+	assert.equal(buffer.pending.length, MAX_PENDING);
+	assert.equal(buffer.pending[0], "kept 2");
+	assert.equal(buffer.dropped, 1);
+});
