@@ -11,8 +11,11 @@ import { logPaths } from "../src/paths.ts";
 /**
  * Real processes. Every process group a test creates is recorded and killed
  * (SIGKILL, by pgid only — never by name) on teardown; nothing else is touched.
+ * Scratch dirs are likewise recorded and removed on teardown, whether a test
+ * passed, failed or timed out (`after` runs regardless of the assertions).
  */
 const pgids: number[] = [];
+const dirs: string[] = [];
 after(() => {
 	for (const pgid of pgids) {
 		try {
@@ -21,10 +24,13 @@ after(() => {
 			// already gone
 		}
 	}
+	for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 });
 
 function scratch(): string {
-	return mkdtempSync(join(tmpdir(), "pi-monitor-test-"));
+	const dir = mkdtempSync(join(tmpdir(), "pi-monitor-test-"));
+	dirs.push(dir);
+	return dir;
 }
 
 function ps(...args: string[]): string {
@@ -43,7 +49,6 @@ test("job: spawned detached, stdin closed, output appended to the two log files,
 	await exited;
 	assert.equal(readFileSync(logs.stdout, "utf8"), "out\nstdin closed\n");
 	assert.equal(readFileSync(logs.stderr, "utf8"), "err\n");
-	rmSync(dir, { recursive: true, force: true });
 });
 
 test("job: pgid of the live leader equals its pid (setsid) and children inherit it", { timeout: 20_000 }, async () => {
@@ -58,7 +63,6 @@ test("job: pgid of the live leader equals its pid (setsid) and children inherit 
 		.filter(([pid]) => pid > 0);
 	assert.equal(rows.filter(([, pgid]) => pgid === job.pgid).length, 3, "shell + two sleeps share the group");
 	killJobGroup(job.pgid);
-	rmSync(dir, { recursive: true, force: true });
 });
 
 test("AC (a): `sleep 300 & sleep 300` — after stop no process of its group survives 6 s later", { timeout: 20_000 }, async () => {
@@ -72,7 +76,6 @@ test("AC (a): `sleep 300 & sleep 300` — after stop no process of its group sur
 	assert.throws(() => process.kill(-job.pgid, 0), { code: "ESRCH" }, "the whole group is gone");
 	assert.equal(groupAlive(job.pgid), false);
 	assert.equal(ps("-eo", "pid=,pgid=,args=").split("\n").filter((l) => new RegExp(`^\\s*\\d+\\s+${job.pgid}\\s`).test(l)).length, 0, "ps lists no process with that pgid");
-	rmSync(dir, { recursive: true, force: true });
 });
 
 test("job: a group that ignores SIGTERM is SIGKILLed by the escalation (gone by 6 s)", { timeout: 20_000 }, async () => {
@@ -85,5 +88,5 @@ test("job: a group that ignores SIGTERM is SIGKILLed by the escalation (gone by 
 	assert.ok(groupAlive(job.pgid), "still alive right after SIGTERM (ignored)");
 	await sleep(5_500);
 	assert.equal(groupAlive(job.pgid), false, "SIGKILL escalation took it down");
-	rmSync(dir, { recursive: true, force: true });
 });
+
