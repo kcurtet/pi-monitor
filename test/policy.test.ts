@@ -70,18 +70,29 @@ test("notifyOn \"\" is no filter: an empty pattern resolves to undefined (no Reg
 });
 
 test("#16: notifyOn in its three spellings — tick, /tick/ and /tick/i — are one pattern: the delimiters are stripped, the flags i m s are honoured, nothing else is added", () => {
-	const cases: [string, string, string][] = [
+	// [as written, the source it compiles to (undefined = no filter at all), its flags]
+	const cases: [string, string | undefined, string][] = [
 		["tick", "tick", ""],
-		["/tick/", "tick", ""],
-		["/tick/i", "tick", "i"],
+		["/tick/", "tick", ""], // the delimiters are stripped
+		["/tick/i", "tick", "i"], // the same source, with its flag
 		["/^ERR/ms", "^ERR", "ms"],
 		["/^keep\\//", "^keep\\/", ""], // an escaped slash inside the literal is the source's own escape, kept as written
 		["/a\\/b/", "a\\/b", ""],
+		["\\/api\\/", "\\/api\\/", ""], // a pattern that must start with a slash escapes it: a bare pattern matching /api/
+		["/api/", "api", ""], // a slash-delimited path is read in the literal spelling: the pattern api
+		["/", "\\/", ""], // a lone slash has no closing delimiter: a bare pattern matching a slash
+		["//", undefined, ""], // an empty literal source is no filter at all, like the empty string — not /(?:)/
+		["//i", undefined, ""],
 	];
 	for (const [pattern, source, flags] of cases) {
-		const re = resolveWatchPolicy({ notifyOn: pattern }).notifyOn!;
-		assert.equal(re.source, source, `notifyOn ${JSON.stringify(pattern)}: the source`);
-		assert.equal(re.flags, flags, `notifyOn ${JSON.stringify(pattern)}: the flags`);
+		const re = resolveWatchPolicy({ notifyOn: pattern }).notifyOn;
+		if (source === undefined) {
+			assert.equal(re, undefined, `notifyOn ${JSON.stringify(pattern)}: no filter`);
+			assert.equal(isEventLine(resolveWatchPolicy({ notifyOn: pattern }), "anything"), true);
+			continue;
+		}
+		assert.equal(re?.source, source, `notifyOn ${JSON.stringify(pattern)}: the source`);
+		assert.equal(re?.flags, flags, `notifyOn ${JSON.stringify(pattern)}: the flags`);
 	}
 	const flagged = resolveWatchPolicy({ notifyOn: "/tick/i" }).notifyOn!;
 	assert.equal(isEventLine({ notifyOn: flagged, untilExit: false, stallMs: 0 }, "TICK 1"), true, "/tick/i matches TICK");
@@ -93,14 +104,15 @@ test("#16: notifyOn in its three spellings — tick, /tick/ and /tick/i — are 
 });
 
 test("#16: a flag outside i, m, s is refused like an invalid pattern (g and y would make the regex stateful under test(); the issue names i, m, s)", () => {
-	for (const bad of ["/tick/g", "/tick/y", "/tick/u", "/tick/e"]) {
+	for (const bad of ["/tick/g", "/tick/y", "/tick/u", "/tick/e", "/tick/I"]) {
 		assert.throws(
 			() => resolveWatchPolicy({ notifyOn: bad }),
 			(err: unknown) => err instanceof Error && /^notifyOn must be a valid JavaScript regular expression/.test(err.message) && /flags i, m, s/.test(err.message),
 			`notifyOn ${JSON.stringify(bad)}`,
 		);
 	}
-	for (const bad of ["[", "/(/", "/(/i", "/tick/ii"]) {
+	for (const bad of ["[", "/(/", "/(/i", "/tick/ii", "/a[/]b/"]) {
+		// `/a[/]b/`: the literal closes at the first unescaped /, the one inside the character class, so what follows reads as flags `]b/` and is refused (the spelling is `/a[\/]b/`).
 		assert.throws(() => resolveWatchPolicy({ notifyOn: bad }), /^Error: notifyOn must be a valid JavaScript regular expression/, `notifyOn ${JSON.stringify(bad)}`);
 	}
 });

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { after } from "node:test";
 
@@ -386,7 +386,6 @@ test("#16: a flagged notifyOn survives the reload — the registry stores /tick/
 	assert.equal(re?.source, "tick");
 	assert.equal(re?.flags, "i", "the reloaded policy compiles the same regex as the first session's");
 	// The restored filter works on the new output: a TICK line is an event, a tock line is not (written by a second process into the job's log).
-	const { appendFileSync } = await import("node:fs");
 	appendFileSync(logPaths(h2.dir, "mon-1").stdout, "tock 1\n");
 	await sleep(200);
 	assert.deepEqual(h2.events().flatMap((n) => n.lines), [], "tock is not an event");
