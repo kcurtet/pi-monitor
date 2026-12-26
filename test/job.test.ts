@@ -129,3 +129,34 @@ test("killJobGroup: the SIGKILL escalation repeats the group signal only — nev
 	await sleep(60);
 	assert.deepEqual(calls, [[-NO_SUCH_PGID, "SIGTERM"], [-NO_SUCH_PGID, "SIGKILL"]]);
 });
+
+test("job: a spawn failure libuv reports after the call (shell not found) is no uncaught exception — the child emits the real errno, nothing was started", { timeout: 20_000 }, async () => {
+	const dir = scratch();
+	let uncaught: unknown;
+	const trap = (err: unknown) => {
+		uncaught = err;
+	};
+	process.once("uncaughtException", trap);
+	try {
+		const job = startJob("x", logPaths(dir, "mon-1"), { shell: "/nonexistent/sh" });
+		assert.equal(job.pid, 0, "nothing was started, so there is no group to signal");
+		const error = await new Promise<NodeJS.ErrnoException>((resolve) => job.child.once("error", resolve));
+		assert.equal(error.code, "ENOENT");
+		assert.match(error.message, /ENOENT/, "the real error reaches the caller");
+		await sleep(50); // a late uncaught exception would surface here
+		assert.equal(uncaught, undefined, "no uncaughtException fired");
+	} finally {
+		process.off("uncaughtException", trap);
+	}
+});
+
+test("pgid 0 (a job that never started) is never signalled: kill(0, sig) would hit every process in our own group", () => {
+	const calls: Call[] = [];
+	const kill: Kill = (pid, signal) => {
+		calls.push([pid, signal]);
+	};
+	assert.equal(signalGroup(0, "SIGTERM", kill), false);
+	assert.equal(groupAlive(0, kill), false);
+	killJobGroup(0, 5, kill)();
+	assert.deepEqual(calls, []);
+});

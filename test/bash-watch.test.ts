@@ -218,3 +218,24 @@ test("spawn failure (log directory cannot be created) → [spawn error] event an
 	assert.equal(h.watch.pgid, 0);
 	assert.equal(h.registry.size, 0);
 });
+
+test("spawn failure reported after the call (shell not found) → [spawn error] with the real errno, an error notice, nothing left running, no uncaught exception", { timeout: 20_000 }, async () => {
+	let uncaught: unknown;
+	const trap = (err: unknown) => {
+		uncaught = err;
+	};
+	process.once("uncaughtException", trap);
+	try {
+		const h = start("x", { shell: "/nonexistent/sh" });
+		const final = await waitFor(() => h.final(), "the error notice");
+		assert.equal(final.reason, "error");
+		assert.deepEqual(final.lines, ["[spawn error] spawn /nonexistent/sh ENOENT"]);
+		assert.ok(final.text.includes(`Full output: ${logPaths(h.dir, "mon-1").stdout}`), final.text);
+		assert.equal(h.watch.pgid, 0);
+		assert.equal(h.registry.size, 0, "the watch is forgotten");
+		await sleep(50); // a late uncaught exception would surface here
+		assert.equal(uncaught, undefined, "no uncaughtException fired");
+	} finally {
+		process.off("uncaughtException", trap);
+	}
+});

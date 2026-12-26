@@ -23,10 +23,23 @@ export interface LogOffsets {
 	stderr: number;
 }
 
+/** How `startJob` runs the command. */
+export interface JobOptions {
+	/** The shell that runs `command` as `<shell> -c <command>`; default `/bin/sh` (`shell: true`). */
+	shell?: string;
+}
+
 export interface Job {
+	/** 0 when the job could not be spawned — its `child` then says why. */
 	pid: number;
 	/** The process group to signal; equals `pid` because the job is spawned detached. */
 	pgid: number;
+	/**
+	 * Emits `error` on the next tick when the spawn failed after the call (ENOENT,
+	 * EACCES, EAGAIN, EMFILE, ENFILE of the shell — libuv reports these only once
+	 * it tried to exec); `pid` is then 0. Listen for it: an unlistened `error`
+	 * event is an uncaught exception that takes the whole session down.
+	 */
 	child: ChildProcess;
 	logs: LogPaths;
 	offsets: LogOffsets;
@@ -39,7 +52,7 @@ export interface Job {
  * the child keeps its own. `offsets` tells a tailer where the job's output starts
  * when the files already held earlier content (ids are reused across sessions).
  */
-export function startJob(command: string, logs: LogPaths): Job {
+export function startJob(command: string, logs: LogPaths, options: JobOptions = {}): Job {
 	mkdirSync(dirname(logs.stdout), { recursive: true });
 	const outFd = openSync(logs.stdout, "a");
 	const errFd = openSync(logs.stderr, "a");
@@ -47,12 +60,15 @@ export function startJob(command: string, logs: LogPaths): Job {
 	const offsets = { stdout: fstatSync(outFd).size, stderr: fstatSync(errFd).size };
 	try {
 		const child = spawn(command, {
-			shell: true,
+			shell: options.shell ?? true,
 			detached: process.platform !== "win32",
 			stdio: ["ignore", outFd, errFd],
 		});
-		if (typeof child.pid !== "number") throw new Error("spawn returned no pid");
-		return { pid: child.pid, pgid: child.pid, child, logs, offsets };
+		// A failed exec is not an exception here: no pid, and `error` on the next tick.
+		// Dropping the child would turn that into an uncaught exception; it is kept,
+		// unstarted (pid 0), for the caller's `error` listener to report.
+		const pid = child.pid ?? 0;
+		return { pid, pgid: pid, child, logs, offsets };
 	} finally {
 		closeSync(outFd);
 		closeSync(errFd);
@@ -62,8 +78,12 @@ export function startJob(command: string, logs: LogPaths): Job {
 /** `process.kill`, or a test double that records instead of signalling. */
 export type Kill = (pid: number, signal: NodeJS.Signals | 0) => unknown;
 
-/** True when at least one process of the group still exists. */
+/**
+ * True when at least one process of the group still exists. A job that never
+ * started (pgid 0) has none — and `kill(0, …)` would mean *our own* group.
+ */
 export function groupAlive(pgid: number, kill: Kill = process.kill): boolean {
+	if (pgid <= 0) return false;
 	try {
 		kill(-pgid, 0);
 		return true;
@@ -74,7 +94,7 @@ export function groupAlive(pgid: number, kill: Kill = process.kill): boolean {
 
 /**
  * Sends `signal` to the whole group. Returns false when nothing was signalled
- * (already gone).
+ * (already gone, or not a group: pgid 0 would be every process in ours).
  *
  * The bare pid is tried only when the group signal fails with EPERM. On ESRCH
  * the group is empty, and the leader belongs to it, so the leader is gone too:
@@ -82,6 +102,7 @@ export function groupAlive(pgid: number, kill: Kill = process.kill): boolean {
  * reused it — and the SIGKILL escalation repeats the attempt 5 s later.
  */
 export function signalGroup(pgid: number, signal: NodeJS.Signals, kill: Kill = process.kill): boolean {
+	if (pgid <= 0) return false;
 	try {
 		kill(-pgid, signal);
 		return true;
@@ -106,6 +127,7 @@ function errnoCode(err: unknown): string | undefined {
  * is known to be gone).
  */
 export function killJobGroup(pgid: number, escalateMs = KILL_ESCALATE_MS, kill: Kill = process.kill): () => void {
+	if (pgid <= 0) return () => {}; // nothing was started: nothing to signal, no timer
 	signalGroup(pgid, "SIGTERM", kill);
 	const timer = setTimeout(() => signalGroup(pgid, "SIGKILL", kill), escalateMs);
 	timer.unref?.();

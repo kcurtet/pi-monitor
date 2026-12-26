@@ -22,6 +22,8 @@ export interface BashWatchOptions {
 	command: string;
 	/** Watch deadline in ms; 0 = none (persistent). Expiry kills the job (until ticket #4). */
 	timeoutMs: number;
+	/** The shell that runs `command` (`<shell> -c <command>`); default `/bin/sh`. */
+	shell?: string;
 	/** Where the two log files go (default: `<agent dir>/pi-monitor`). */
 	logDirectory?: string;
 	/** Log polling interval (default `DEFAULT_POLL_MS`). */
@@ -112,7 +114,7 @@ export function createBashWatch(options: BashWatchOptions): BashWatch {
 	};
 
 	try {
-		job = startJob(options.command, logs);
+		job = startJob(options.command, logs, { shell: options.shell });
 	} catch (err) {
 		// Reported like an asynchronous spawn error: after the tool has returned.
 		const message = err instanceof Error ? err.message : String(err);
