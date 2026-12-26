@@ -134,7 +134,8 @@ test("AC (d): jobs only in B, none touched → A's footer is `monitor 1 running 
 	assert.deepEqual(source.jobs, [], "an outcome of another directory is not this session's footer business");
 	assert.equal(source.elsewhere, 1, "only the running one is counted");
 	assert.equal(footerLine(a)!.text, "monitor 1 running · +1 elsewhere");
-	assert.match(a.rt.list().text, /^- mon-1 \[bash\] b one — running \d+s, watch attached\n- mon-2 \[bash\] b two — exit 0 after \d+s, watch ended\(exit\)$/);
+	// A's listing names B's jobs with their directory (the cwd suffix); the footer is what scopes them away.
+	assert.match(a.rt.list().text, /^- mon-1 \[bash\] b one — running \d+s, watch attached · \[\/sessions\/b\]\n- mon-2 \[bash\] b two — exit 0 after \d+s, watch ended\(exit\) · \[\/sessions\/b\]$/);
 
 	a.rt.stop({ taskId: "mon-1" }); // A stops it: touched, so its outcome is A's to show — then nothing runs anywhere
 	await waitGone(a, "mon-1");

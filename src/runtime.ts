@@ -23,7 +23,7 @@ import { feedLine, notBlocked } from "./blocked.ts";
 import { formatFooter, type FooterJob, type FooterSource } from "./footer.ts";
 import { JobRegistry, UNKNOWN_EXIT, watchEndReason, type JobExit, type JobKillReason, type JobRecord, type JobState } from "./jobs.ts";
 import { formatDetachedJobs, formatJobEnded, lastLines, tailLines } from "./notice.ts";
-import { logDirectory, type LogPaths } from "./paths.ts";
+import { cwdSuffix, logDirectory, type LogPaths } from "./paths.ts";
 import { DEFAULT_TTL_MS, InvalidNotifyOn, isEventLine, notifyOnText, resolveTtlMs, resolveWatchPolicy, type PolicyDefaults, type PolicyRefusal, type RefusalResult, type TtlParams, type WatchPolicy, type WatchPolicyParams } from "./policy.ts";
 import { detachedWatch, emptyRegistry, isPastTtl, merge, prunable, replayBlocked, replayLines, type RegistryFile } from "./registry-file.ts";
 import { createRegistryStore, type RegistryStore } from "./registry-store.ts";
@@ -39,12 +39,13 @@ export interface MonitorRuntimeOptions {
 	/** Id assigner (`mon-N`); default: one counter per runtime. */
 	nextId?: () => string;
 	logDirectory?: string;
-	/** The directory a job started here is recorded in (its `cwd`); default: `process.cwd()` at the start. */
+	/** The directory a job started here is recorded in (the registry's `cwd`); default: the process's cwd at the start. */
 	cwd?: string;
 	/**
 	 * The session's working directory, read whenever the footer is rendered
 	 * (the footer is scoped to it: a job recorded in another directory is
-	 * shown in full only when this runtime touched it). Default: `process.cwd()`.
+	 * shown in full only when this runtime touched it; every listing and result
+	 * names such a job with its directory). Default: `process.cwd()`.
 	 * A function, not the static `cwd` above: pi never changes directory, and
 	 * a test pins it without touching the process.
 	 */
@@ -144,6 +145,16 @@ export class MonitorRuntime {
 		return (this.options.now ?? Date.now)();
 	}
 
+	/** The session's directory at this moment: the seam the footer and every listing compare the jobs' cwds with. */
+	private get sessionCwd(): string {
+		return this.options.sessionCwd?.() ?? process.cwd();
+	}
+
+	/** A job's id as a result names it: `mon-2 [~/dev/b]` when the job's cwd is not the session's, the bare id otherwise. */
+	private named(job: JobRecord): string {
+		return `${job.id}${cwdSuffix(job.cwd, this.sessionCwd, " ")}`;
+	}
+
 	/** `monitor`: start a job (or a ws watch) and its watch. */
 	start(params: MonitorStartParams): OpResult<{ taskId: string; kind: WatchCore["kind"]; source: "command" | "websocket"; timeoutMs: number; persistent: boolean; description: string; untilExit: boolean; stallMs?: number; notifyOn?: string; logs?: LogPaths; ttlMs?: number; expiresAt?: number }> {
 		const hasCmd = params.command !== undefined;
@@ -198,12 +209,12 @@ export class MonitorRuntime {
 		if (job.state !== "running" || !groupAlive(job.pgid)) {
 			if (job.state === "running") this.recordGone(job); // the record said running, the process is not: it ended while nobody watched
 			const tails = { stdout: lastLines(readLastLines(job.logs.stdout)), stderr: lastLines(readLastLines(job.logs.stderr)) };
-			return { text: formatJobEnded(job, tails, this.now), details: { taskId, attached: false, blocked: false, stalled: false, state: job.state, exit: job.exit ?? null } };
+			return { text: formatJobEnded(job, tails, this.now, this.sessionCwd), details: { taskId, attached: false, blocked: false, stalled: false, state: job.state, exit: job.exit ?? null } };
 		}
 		const handle = this.handles.get(taskId) ?? this.observe(job);
 		if (this.observed.has(taskId)) this.replayBlockedFlag(job); // a job of another session: its flag is read from its logs (the record's may be stale)
 		if (this.watches.get(taskId)) {
-			return { text: `${taskId} (${job.description}) already has an active watch — one watch per job. Its notices keep arriving; monitor_stop it first if you want a watch with another policy.`, details: { taskId, attached: false, blocked: job.blocked.blocked, stalled: this.isStalled(job) } };
+			return { text: `${this.named(job)} (${job.description}) already has an active watch — one watch per job. Its notices keep arriving; monitor_stop it first if you want a watch with another policy.`, details: { taskId, attached: false, blocked: job.blocked.blocked, stalled: this.isStalled(job) } };
 		}
 		const restore = !hasPolicyParams(params);
 		// An invalid notifyOn is an error result, before the watch exists: the job's policy is left as it was.
@@ -228,7 +239,7 @@ export class MonitorRuntime {
 		this.persist();
 		const blocked = job.blocked.blocked ? job.blocked.question : undefined;
 		return {
-			text: formatAttachResult({ id: taskId, description: job.description, policy, runningMs: this.now - job.startedAt, blocked }),
+			text: formatAttachResult({ id: taskId, description: job.description, policy, runningMs: this.now - job.startedAt, blocked, cwd: job.cwd }, this.sessionCwd),
 			details: { taskId, attached: true, blocked: blocked !== undefined, stalled: this.isStalled(job), ...(blocked !== undefined ? { question: blocked } : {}), policyRestored: restore, timeoutMs: policy.timeoutMs, persistent: policy.persistent, untilExit: policy.untilExit, stallMs: policy.stallMs, ...(policy.notifyOn ? { notifyOn: notifyOnText(policy.notifyOn) } : {}) },
 		};
 	}
@@ -265,19 +276,20 @@ export class MonitorRuntime {
 			for (const job of running) this.stopJob(job);
 			for (const watch of wsWatches) this.endWs(watch);
 			const stopped = [...running.map((job) => job.id), ...wsWatches.map((w) => w.core.id)];
-			return { text: `Stopped ${stopped.length} monitor${stopped.length === 1 ? "" : "s"}: ${stopped.join(", ")}. Jobs killed (SIGTERM, SIGKILL after 5 s); watches ended without a notice.`, details: { stopped } };
+			const named = [...running.map((job) => this.named(job)), ...wsWatches.map((w) => w.core.id)];
+			return { text: `Stopped ${stopped.length} monitor${stopped.length === 1 ? "" : "s"}: ${named.join(", ")}. Jobs killed (SIGTERM, SIGKILL after 5 s); watches ended without a notice.`, details: { stopped } };
 		}
 		const job = this.jobs.get(taskId);
 		if (job) {
 			if (job.state !== "running") {
-				return { text: `${taskId} (${job.description}) already ended (${formatJobState(job, this.now)}); nothing to stop.`, details: { stopped: [] } };
+				return { text: `${this.named(job)} (${job.description}) already ended (${formatJobState(job, this.now)}); nothing to stop.`, details: { stopped: [] } };
 			}
 			if (!groupAlive(job.pgid)) {
 				this.recordGone(job);
-				return { text: `${taskId} (${job.description}) already ended (${formatJobState(job, this.now)}); nothing to stop.`, details: { stopped: [] } };
+				return { text: `${this.named(job)} (${job.description}) already ended (${formatJobState(job, this.now)}); nothing to stop.`, details: { stopped: [] } };
 			}
 			this.stopJob(job, "stopped");
-			return { text: formatStopped({ id: taskId, description: job.description, kind: "job" }), details: { stopped: [taskId] } };
+			return { text: formatStopped({ id: taskId, description: job.description, kind: "job", cwd: job.cwd }, this.sessionCwd), details: { stopped: [taskId] } };
 		}
 		const watch = this.watches.get(taskId);
 		if (watch) {
@@ -292,7 +304,7 @@ export class MonitorRuntime {
 		this.refresh();
 		const { jobs, ws } = this.overview();
 		const now = this.now;
-		return { text: formatMonitorList(jobs, ws, now, this.isStalled), details: monitorListDetails(jobs, ws, now, this.isStalled) };
+		return { text: formatMonitorList(jobs, ws, now, this.isStalled, this.sessionCwd), details: monitorListDetails(jobs, ws, now, this.isStalled) };
 	}
 
 	/** One line per entry, in list order (what `/monitors` shows): jobs with their events and log paths, then the ws watches. */
@@ -300,7 +312,7 @@ export class MonitorRuntime {
 		this.refresh();
 		const { jobs, ws } = this.overview();
 		const now = this.now;
-		return [...jobs.map((job) => formatJobMonitorsLine(job, this.eventsDelivered(job.id), now, this.isStalled(job))), ...ws.map((w) => formatWsLine(w, now))];
+		return [...jobs.map((job) => formatJobMonitorsLine(job, this.eventsDelivered(job.id), now, this.isStalled(job), this.sessionCwd)), ...ws.map((w) => formatWsLine(w, now))];
 	}
 
 	/** `/monitors <id>`: the job's last log lines; an unknown id and a ws watch are answers, not throws. */
@@ -333,7 +345,7 @@ export class MonitorRuntime {
 	 * touching it is in neither (it is in `monitor_list` / `/monitors`).
 	 */
 	footerJobs(): FooterSource {
-		const sessionCwd = (this.options.sessionCwd ?? (() => process.cwd()))();
+		const sessionCwd = this.sessionCwd;
 		const jobs: FooterJob[] = [];
 		let elsewhere = 0;
 		for (const job of this.jobs.list()) {
@@ -417,7 +429,7 @@ export class MonitorRuntime {
 		const all = this.jobs.list();
 		const running = all.filter((job) => job.state === "running");
 		const ended = all.filter((job) => job.state !== "running" && (job.endedAt ?? 0) >= (this.lastShutdownAt ?? 0));
-		const text = formatDetachedJobs(running, ended, now);
+		const text = formatDetachedJobs(running, ended, now, this.sessionCwd);
 		if (text === undefined) return undefined;
 		const view = (job: JobRecord) => ({ taskId: job.id, description: job.description, state: job.state, pid: job.pid, pgid: job.pgid, exit: job.exit ?? null, ...(job.killReason ? { killReason: job.killReason } : {}), ttlMs: job.ttlMs, expiresAt: expiresAtMs(job), startedAt: job.startedAt, endedAt: job.endedAt ?? null, logs: job.logs });
 		return { text, details: { reason: "detached-jobs", running: running.map(view), ended: ended.map(view) } };

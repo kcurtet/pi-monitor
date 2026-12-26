@@ -8,6 +8,7 @@
 import { questionText } from "./blocked.ts";
 import type { JobExit } from "./jobs.ts";
 import type { LogPaths } from "./paths.ts";
+import { cwdSuffix } from "./paths.ts";
 import { MAX_EVENTS_PER_NOTICE, MAX_LINE_LENGTH } from "./policy.ts";
 import { formatElapsed } from "./footer.ts";
 import { expiresAt } from "./registry-file.ts";
@@ -173,6 +174,8 @@ export interface EndedJobView extends JobStateView {
 	id: string;
 	description: string;
 	logs: LogPaths;
+	/** Where the job runs; absent on a record that carries none. */
+	cwd?: string;
 }
 
 /** A job the `detached-jobs` notice names: the list-line fields plus when it expires (running) and its logs. */
@@ -190,31 +193,33 @@ const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ?
  * to list (then no notice is sent). It triggers no turn: the glue appends it
  * to the session with `triggerTurn: false` (idle: at once, before the next
  * prompt; busy: at the end of the running turn — never steered into it).
+ * Every job is listed whatever its directory; the line of one whose cwd is
+ * not `sessionCwd` ends with its cwd suffix (`./paths.ts`).
  */
-export function formatDetachedJobs(running: readonly DetachedJobView[], ended: readonly DetachedJobView[], now: number): string | undefined {
+export function formatDetachedJobs(running: readonly DetachedJobView[], ended: readonly DetachedJobView[], now: number, sessionCwd?: string): string | undefined {
 	if (running.length === 0 && ended.length === 0) return undefined;
 	const out = [`[pi-monitor] ${plural(running.length, "job")} from an earlier pi session ${running.length === 1 ? "is" : "are"} still running, unwatched; ${plural(ended.length, "job")} ended since the last shutdown.`];
 	if (running.length > 0) {
 		out.push("Still running (not watched again — their logs keep growing):");
 		for (const job of running) {
 			const left = expiresAt(job) - now;
-			out.push(`- ${job.id} ${job.description} — ${formatJobState(job, now)}, expires in ${formatElapsed(left)} · monitor_attach({"taskId": "${job.id}"}) to watch it again, monitor_stop to end it`);
+			out.push(`- ${job.id} ${job.description} — ${formatJobState(job, now)}, expires in ${formatElapsed(left)} · monitor_attach({"taskId": "${job.id}"}) to watch it again, monitor_stop to end it${cwdSuffix(job.cwd, sessionCwd)}`);
 		}
 	}
 	if (ended.length > 0) {
 		out.push("Ended since the last shutdown:");
 		for (const job of ended) {
-			out.push(`- ${job.id} ${job.description} — ${formatJobState(job, now)} · logs: ${job.logs.stdout} (stderr: ${job.logs.stderr}); monitor_attach("${job.id}") for its last lines`);
+			out.push(`- ${job.id} ${job.description} — ${formatJobState(job, now)} · logs: ${job.logs.stdout} (stderr: ${job.logs.stderr}); monitor_attach("${job.id}") for its last lines${cwdSuffix(job.cwd, sessionCwd)}`);
 		}
 	}
 	return out.join("\n");
 }
 
-/** `monitor_attach` on an ended job: its exit, then the last lines of both logs (stderr tagged). */
-export function formatJobEnded(job: EndedJobView, tails: { stdout: string[]; stderr: string[] }, now = Date.now()): string {
+/** `monitor_attach` on an ended job: its exit, then the last lines of both logs (stderr tagged); the id carries the cwd suffix when the job is not the session's. */
+export function formatJobEnded(job: EndedJobView, tails: { stdout: string[]; stderr: string[] }, now = Date.now(), sessionCwd?: string): string {
 	const body = (lines: string[]) => (lines.length === 0 ? "(no output)" : lines.join("\n"));
 	return [
-		`Job ${job.id} (${job.description}) already ended: ${formatJobState(job, now)}. No watch was created.`,
+		`Job ${job.id}${cwdSuffix(job.cwd, sessionCwd, " ")} (${job.description}) already ended: ${formatJobState(job, now)}. No watch was created.`,
 		`Last lines of ${job.logs.stdout}:`,
 		body(tails.stdout),
 		`Last lines of ${job.logs.stderr} (tagged [stderr]):`,

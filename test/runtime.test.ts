@@ -23,7 +23,20 @@ import type { BashWatch } from "../src/bash-watch.ts";
  */
 const pgids: number[] = [];
 const dirs: string[] = [];
+/** Every runtime this file built: the teardown shuts them down before the kills and the removals, so a test that dies on an assertion before stopping its jobs leaves no runtime to write `jobs.json` back into a directory that was just removed. */
+const runtimes: MonitorRuntime[] = [];
+const track = (rt: MonitorRuntime) => {
+	runtimes.push(rt);
+	return rt;
+};
 after(() => {
+	for (const rt of runtimes) {
+		try {
+			rt.shutdown();
+		} catch {
+			// a teardown never throws
+		}
+	}
 	for (const pgid of pgids) {
 		if (pgid <= 0) continue;
 		try {
@@ -67,13 +80,13 @@ function harness(overrides: Partial<MonitorRuntimeOptions> = {}): Harness {
 	const dir = mkdtempSync(join(tmpdir(), "pi-monitor-rt-"));
 	dirs.push(dir);
 	const notices: Recorded[] = [];
-	const rt = new MonitorRuntime({
+	const rt = track(new MonitorRuntime({
 		deliver: (notice) => notices.push({ ...notice, text: renderNotice(notice.watch, notice.lines, notice.isFinal, notice.reason, { question: notice.question }) }),
 		logDirectory: dir,
 		pollMs: 25,
 		flushMs: 80,
 		...overrides,
-	});
+	}));
 	return {
 		rt,
 		notices,
@@ -519,36 +532,37 @@ test("AC (b) runtime: a started job is announced once (its record exists by then
 	assert.deepEqual(announced2, [], "no job record, nothing for the footer: no announcement");
 });
 
-test("AC (g): /monitors <id> → the job's last 30 log lines: stdout first, stderr below with its tag when it has output", { timeout: 20_000 }, async () => {
-	const h = harness();
+test("AC (g): /monitors <id> → the job's last 30 log lines: cwd, then stdout first, stderr below with its tag when it has output", { timeout: 20_000 }, async () => {
+	const h = harness({ cwd: "/proj/a" });
 	h.start(`for i in $(seq 1 45); do echo "out $i"; done; for i in 1 2 3; do echo "err $i" >&2; done; echo done; sleep 30`, { description: "build", persistent: true });
 	await waitFor(() => (readFileSync(logsOf(h).stdout, "utf8").endsWith("done\n") ? true : undefined), "the output on disk");
 	const result = h.rt.detail("mon-1");
 	assert.deepEqual(result.details, { taskId: "mon-1", found: true });
 	const lines = result.text.split("\n");
 	assert.equal(lines[0], "mon-1 (build) — running 0s · last 30 lines");
-	assert.equal(lines[1], `Last lines of ${logsOf(h).stdout}:`);
-	const out = lines.slice(2, 32);
+	assert.equal(lines[1], "cwd: /proj/a", "the detail always says where the job runs");
+	assert.equal(lines[2], `Last lines of ${logsOf(h).stdout}:`);
+	const out = lines.slice(3, 33);
 	assert.equal(out.length, 30);
 	assert.deepEqual([out[0], out[1], out.at(-1)], ["out 17", "out 18", "done"], "the last 30 lines: 46 were written (45 + done)");
-	assert.deepEqual(lines.slice(32), [`Last lines of ${logsOf(h).stderr} (tagged [stderr]):`, "[stderr] err 1", "[stderr] err 2", "[stderr] err 3"]);
-	assert.equal(lines.length, 36, "header, stdout label, 30 lines, stderr label, 3 lines");
+	assert.deepEqual(lines.slice(33), [`Last lines of ${logsOf(h).stderr} (tagged [stderr]):`, "[stderr] err 1", "[stderr] err 2", "[stderr] err 3"]);
+	assert.equal(lines.length, 37, "header, cwd, stdout label, 30 lines, stderr label, 3 lines");
 	h.rt.stop({ taskId: "all" });
 	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
 });
 
 test("AC (g): /monitors <id> with no stderr output shows stdout only; a job with nothing on disk yet says so; an unknown id and a WebSocket watch answer, never throw", { timeout: 20_000 }, async () => {
-	const h = harness();
+	const h = harness({ cwd: "/proj/a" });
 	h.start("echo hi; sleep 30", { persistent: true });
 	await waitFor(() => (readFileSync(logsOf(h).stdout, "utf8") === "hi\n" ? true : undefined), "the line on disk");
-	assert.equal(h.rt.detail("mon-1").text, `mon-1 (desc) — running 0s · last 30 lines\nLast lines of ${logsOf(h).stdout}:\nhi`);
+	assert.equal(h.rt.detail("mon-1").text, `mon-1 (desc) — running 0s · last 30 lines\ncwd: /proj/a\nLast lines of ${logsOf(h).stdout}:\nhi`);
 	h.rt.stop({ taskId: "all" });
 	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
 
-	const h2 = harness();
+	const h2 = harness({ cwd: "/proj/a" });
 	h2.start("sleep 30", { persistent: true });
 	await sleep(100);
-	assert.equal(h2.rt.detail("mon-1").text, "mon-1 (desc) — running 0s · last 30 lines\n(no output yet)");
+	assert.equal(h2.rt.detail("mon-1").text, "mon-1 (desc) — running 0s · last 30 lines\ncwd: /proj/a\n(no output yet)");
 	h2.rt.stop({ taskId: "all" });
 	await waitGroupGone(h2.rt.jobs.get("mon-1")!.pgid, 2_000);
 
