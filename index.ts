@@ -15,8 +15,9 @@
  * Jobs are durable: every record lives in `jobs.json` beside the logs, the
  * session's shutdown only detaches the watches (the processes outlive pi),
  * and every `session_start` reconciles the registry — dead jobs recorded,
- * expired TTLs killed, old records pruned — then queues one informational
- * `detached-jobs` message for the next prompt (no turn is triggered).
+ * expired TTLs killed, old records pruned — then appends one informational
+ * `detached-jobs` message to the session without starting a turn (idle: at
+ * once, before the next prompt; busy: at the end of the running turn).
  *
  * While there is something to show, one status line in pi's footer (key
  * `pi-monitor`) summarises the jobs — running count, per-job state, blocked
@@ -176,15 +177,19 @@ export default function monitorExtension(api: ExtensionAPI) {
 		footer = undefined;
 		// Durable jobs (spec R3): reconcile the registry file, then — only when there is something to list — one
 		// informational message about the jobs still running and the ones that ended since the last shutdown.
-		// Sent without `triggerTurn` while the session is idle: pi appends it to the session without starting a
-		// turn (extensions.md, "pi.sendMessage": "Without it, an idle session stores the message without starting
-		// a turn") — it sits in the context *before* the user's next prompt, which stays the last thing said (pi
-		// 1.12.0 has no "silent" delivery mode; `nextTurn` would inject the message after the prompt, and the
-		// model then reads it as the turn's only content — seen in the ticket #8 smoke). Reconcile runs in print /
-		// JSON mode too: the registry must be true whatever the mode.
+		// `triggerTurn: false`: while the session is idle pi appends the message at once, without starting a turn
+		// (extensions.md, "pi.sendMessage": "Without it, an idle session stores the message without starting a
+		// turn"; agent-session.js sendCustomMessage → _appendCustomMessage); should the session be busy, it is
+		// appended after the current turn ends, not steered into it ("`triggerTurn: false` while streaming - The
+		// message is not steered or queued as a follow-up; it is appended after the current turn ends"). It sits
+		// in the context *before* the user's next prompt, which stays the last thing said (pi 1.12.0 has no
+		// "silent" delivery mode; `nextTurn` would inject the message after the prompt, and the model then read
+		// it as the turn's only content — seen in the ticket #8 smoke). Reconcile runs in print / JSON mode too:
+		// the registry must be true whatever the mode, on every `session_start` reason (startup, reload, new,
+		// resume, fork — pi only reloads an idle session, so no reason is special-cased here).
 		const detached = runtime.reconcile();
 		if (detached !== undefined) {
-			pi.sendMessage({ customType: "monitor-detached", content: detached.text, display: true, details: { reason: detached.details.reason, running: detached.details.running, ended: detached.details.ended } });
+			pi.sendMessage({ customType: "monitor-detached", content: detached.text, display: true, details: { reason: detached.details.reason, running: detached.details.running, ended: detached.details.ended } }, { triggerTurn: false });
 		}
 		if (!ctx.hasUI) return; // print / JSON mode: no footer (setStatus would be a no-op, the timer useless)
 		// The status API takes a plain string: each segment of the line carries its own tone through the theme

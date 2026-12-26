@@ -187,8 +187,9 @@ const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ?
  * the jobs still running from earlier pi sessions — unwatched, with the
  * `monitor_attach` hint — and the ones that ended since the last shutdown,
  * with their exit and where their logs are. undefined when there is nothing
- * to list (then no notice is sent). It triggers no turn: the glue queues it
- * for the next prompt.
+ * to list (then no notice is sent). It triggers no turn: the glue appends it
+ * to the session with `triggerTurn: false` (idle: at once, before the next
+ * prompt; busy: at the end of the running turn — never steered into it).
  */
 export function formatDetachedJobs(running: readonly DetachedJobView[], ended: readonly DetachedJobView[], now: number): string | undefined {
 	if (running.length === 0 && ended.length === 0) return undefined;
