@@ -168,10 +168,10 @@ test("/monitors line: the monitor_list line plus the events delivered and both l
 	const tails = { stdout: ["a", "b"], stderr: ["e"] };
 	assert.equal(
 		formatJobTail(running, tails, T0 + 12_000),
-		[`mon-1 (build) — running 12s · last 30 lines`, `Last lines of ${logs.stdout}:`, "a", "b", `Last lines of ${logs.stderr} (tagged [stderr]):`, "[stderr] e"].join("\n"),
+		[`mon-1 (build) — running 12s · last 30 lines`, "cwd: /tmp", `Last lines of ${logs.stdout}:`, "a", "b", `Last lines of ${logs.stderr} (tagged [stderr]):`, "[stderr] e"].join("\n"),
 	);
-	assert.equal(formatJobTail(running, { stdout: [], stderr: [] }, T0), `mon-1 (build) — running 0s · last 30 lines\n(no output yet)`);
-	assert.equal(formatJobTail(running, { stdout: [], stderr: ["e"] }, T0), `mon-1 (build) — running 0s · last 30 lines\nLast lines of ${logs.stdout}:\n(no output)\nLast lines of ${logs.stderr} (tagged [stderr]):\n[stderr] e`);
+	assert.equal(formatJobTail(running, { stdout: [], stderr: [] }, T0), `mon-1 (build) — running 0s · last 30 lines\ncwd: /tmp\n(no output yet)`, "the detail always says where the job runs");
+	assert.equal(formatJobTail(running, { stdout: [], stderr: ["e"] }, T0), `mon-1 (build) — running 0s · last 30 lines\ncwd: /tmp\nLast lines of ${logs.stdout}:\n(no output)\nLast lines of ${logs.stderr} (tagged [stderr]):\n[stderr] e`);
 });
 
 test("monitor_list text: a stalled job — the flag is the watch's, given to the text from outside (the runtime reads the active watch): `stalled` after the blocked question, in the details; absent by default", () => {
