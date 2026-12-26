@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { after } from "node:test";
 
@@ -210,6 +210,12 @@ test("reconcile: the blocked marker is replayed from the last lines (a marker wi
 	h1.start("echo gone", { description: "ended in one", persistent: true }); // mon-2 ends before the shutdown
 	await waitFor(() => (h1.rt.jobs.get("mon-2")!.state === "exited" ? true : undefined), "mon-2's exit");
 	h1.rt.shutdown();
+	// The record on disk says "not blocked" (what an older file, or a flag lowered after the last save, would hold):
+	// only the logs know — the replay must raise it.
+	const file = readRegistry(h1)!;
+	assert.equal(file.jobs.find((job) => job.id === "mon-1")!.blocked.blocked, true, "the raise was persisted as it happened (ruling: a fact of the job)");
+	file.jobs.find((job) => job.id === "mon-1")!.blocked = { blocked: false, question: undefined };
+	writeFileSync(registryPath(h1), JSON.stringify(file));
 	const h2 = second(h1);
 	const notice = h2.rt.reconcile()!;
 	assert.match(notice.text, /1 job from an earlier pi session is still running, unwatched; 0 jobs ended since the last shutdown\./, "mon-2 ended before the shutdown: not announced");
@@ -259,4 +265,104 @@ test("AC (j): README and glue — durability, the registry location, the TTL and
 	assert.doesNotMatch(start, /triggerTurn: true/, "session_start triggers no turn");
 	assert.match(glue, /ttl_ms: Type\.Optional\(Type\.Number\(\{ minimum: 60_000, maximum: 604_800_000/);
 	assert.match(glue, /runtime\.reconcile\(\)/);
+});
+
+test("a kill never loses to an exit on disk: the owner's monitor_stop while another session has a watch on the job (an observed handle) → the registry says killed(stopped) and the other session lists killed(stopped), never exit unknown", { timeout: 20_000 }, async () => {
+	const h1 = harness();
+	h1.start("sleep 30", { description: "owned", persistent: true });
+	const pgid = h1.rt.jobs.get("mon-1")!.pgid;
+	const h2 = second(h1);
+	h2.rt.reconcile();
+	assert.equal(h2.rt.attach({ taskId: "mon-1" }).details.attached, true, "the other session watches the job through an observed handle");
+	h1.rt.stop({ taskId: "mon-1" });
+	await waitFor(() => (groupAlive(pgid) ? undefined : true), "the group to be gone", 6_000);
+	await waitFor(() => (h2.rt.watches.size === 0 ? true : undefined), "the observer's watch to end with the exit", 6_000);
+	await sleep(100);
+	assert.equal(h1.rt.jobs.get("mon-1")!.state, "killed", "the owner's own memory says killed before any list(): its exit path reloads the record first");
+	assert.equal(h2.rt.jobs.get("mon-1")!.state, "killed", "and the observer never turned it into an unknown exit");
+	const onDisk = readRegistry(h1)!.jobs.find((job) => job.id === "mon-1")!;
+	assert.equal(onDisk.state, "killed", `the registry keeps the kill (state ${onDisk.state}, watch ${JSON.stringify(onDisk.watch)})`);
+	assert.equal(onDisk.killReason, "stopped");
+	assert.match(h1.rt.list().text, /^- mon-1 \[bash\] owned — killed\(stopped\) after \d+s/m, "the owner too (its stale `exited` gives way to the disk's kill)");
+	assert.match(h2.rt.list().text, /^- mon-1 \[bash\] owned — killed\(stopped\) after \d+s/m, "the observer lists the kill, not an unknown exit");
+});
+
+test("blocked transitions are persisted as they happen (a fact of the job, not of the watch): a raise and a lower are on disk at once, and another session's refresh sees them", { timeout: 20_000 }, async () => {
+	const h1 = harness();
+	h1.start("echo '::monitor-blocked:: Deploy?'; sleep 0.6; echo working; sleep 30", { description: "flag", persistent: true });
+	const h2 = second(h1);
+	await waitFor(() => (readRegistry(h1)!.jobs[0]?.blocked?.blocked === true ? true : undefined), "the raise on disk");
+	assert.equal(h2.rt.jobs.get("mon-1"), undefined, "the other session has not loaded anything yet");
+	assert.match(h2.rt.list().text, /blocked: Deploy\?/, "its refresh brings the persisted flag");
+	await waitFor(() => (readRegistry(h1)!.jobs[0]?.blocked?.blocked === false ? true : undefined), "the lower on disk");
+	assert.doesNotMatch(h2.rt.list().text, /blocked:/);
+	await h2.stopAll();
+});
+
+test("AC (c) hot: a registry file that turns corrupt while the session runs → refresh renames it aside and returns without merging (the in-memory jobs stay); the next save writes a valid file again", { timeout: 20_000 }, async () => {
+	const h = harness();
+	h.start("sleep 30", { description: "hot", persistent: true });
+	writeFileSync(registryPath(h), "{ corrupt");
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] hot — running \d+s, watch attached$/, "nothing merged, nothing lost");
+	assert.equal(existsSync(registryPath(h)), false, "the corrupt file was moved aside");
+	assert.equal(existsSync(registryPath(h) + ".corrupt"), true);
+	await h.stopAll();
+	const onDisk = readRegistry(h)!;
+	assert.equal(onDisk.jobs[0].state, "killed", "the next save replaced the corrupt file with a valid registry");
+});
+
+test("AC (f) notice: a job killed(ttl) at the reconcile is announced under \"Ended since the last shutdown\", with nothing still running", { timeout: 20_000 }, async () => {
+	const h1 = harness();
+	h1.start("sleep 30", { persistent: true, ttl_ms: 60_000 });
+	h1.rt.shutdown();
+	const h2 = second(h1, { now: () => Date.now() + 2 * 3_600_000 });
+	const notice = h2.rt.reconcile()!;
+	assert.match(notice.text, /^\[pi-monitor\] 0 jobs from an earlier pi session are still running, unwatched; 1 job ended since the last shutdown\.\nEnded since the last shutdown:\n- mon-1 desc — killed\(ttl\) after \d+s · logs: .*; monitor_attach\("mon-1"\) for its last lines$/);
+	assert.deepEqual(notice.details.running, []);
+	assert.equal(notice.details.ended[0].killReason, "ttl");
+	await waitFor(() => (h2.rt.jobs.get("mon-1")!.state === "killed" ? true : undefined), "killed");
+});
+
+test("attach on a job of another session replays the blocked marker from its logs when the record does not carry it", { timeout: 20_000 }, async () => {
+	const h1 = harness();
+	h1.start("echo '::monitor-blocked:: Ship?'; sleep 30", { description: "replay", persistent: true });
+	await waitFor(() => (h1.rt.jobs.get("mon-1")!.blocked.blocked ? true : undefined), "the live flag");
+	h1.rt.shutdown();
+	// The record on disk says not blocked (as an older file would): only the logs know.
+	const file = readRegistry(h1)!;
+	file.jobs[0].blocked = { blocked: false, question: undefined };
+	writeFileSync(registryPath(h1), JSON.stringify(file));
+	const h2 = second(h1);
+	h2.rt.list(); // loaded through a refresh, no reconcile
+	assert.equal(h2.rt.jobs.get("mon-1")!.blocked.blocked, false);
+	const attach = h2.rt.attach({ taskId: "mon-1" });
+	assert.equal(attach.details.blocked, true, "the attach replayed the marker");
+	assert.equal(attach.details.question, "Ship?");
+	assert.match(attach.text, /The job is blocked: Ship\?\./);
+	await h2.stopAll();
+});
+
+test("a failed registry write is reported once per runtime (console.error), and reported again after a write succeeded in between", { timeout: 20_000 }, async () => {
+	const h = harness();
+	const other = second(h); // a runtime whose saves go through `reconcile()`
+	const errors: string[] = [];
+	const original = console.error;
+	console.error = (...args: unknown[]) => {
+		errors.push(args.map(String).join(" "));
+	};
+	try {
+		chmodSync(h.dir, 0o500);
+		other.rt.reconcile(); // cannot write (EACCES on the temp file)
+		other.rt.reconcile();
+		assert.equal(errors.length, 1, `one report for repeated failures (${errors.length})`);
+		assert.match(errors[0], /jobs\.json/);
+		chmodSync(h.dir, 0o700);
+		other.rt.reconcile();
+		chmodSync(h.dir, 0o500);
+		other.rt.reconcile();
+		assert.equal(errors.length, 2, "a success resets the report");
+	} finally {
+		console.error = original;
+		chmodSync(h.dir, 0o700);
+	}
 });

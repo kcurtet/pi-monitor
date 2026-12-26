@@ -134,6 +134,12 @@ export class JobRegistry {
 		job.blocked = notBlocked();
 	}
 
+	/** The record changed outside the mutators (the blocked flag): stamps it, so the registry file's merge can tell. */
+	touch(id: string, at: number = Date.now()): void {
+		const job = this.jobs.get(id);
+		if (job) job.updatedAt = at;
+	}
+
 	setPolicy(id: string, policy: WatchPolicy, at: number = Date.now()): void {
 		const job = this.jobs.get(id);
 		if (job) {

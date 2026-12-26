@@ -116,15 +116,31 @@ function isStoredJobLike(value: unknown): value is StoredJob {
 /**
  * Two registries into one, record by record: an id present on both sides
  * takes the record with the higher `updatedAt` (a tie keeps `memory`, the one
- * being saved); an id on one side only is kept. `nextId` and `lastShutdownAt`\n * are the maxima. Order: memory's first, then the disk-only ones.
+ * being saved) — with one precedence: a job's state is final, so a terminal
+ * record never loses to a `running` one of the same id (a session that still
+ * holds the job as running only touches its watch or policy: that is no news
+ * about the job), and `killed` never loses to `exited` (a kill is a decision
+ * someone made and saved; an `exited(unknown)` is what a second session's
+ * observer concludes when it sees the process go — the kill keeps the
+ * other's `exit` if it has none). An id on one side only is kept. `nextId`
+ * and `lastShutdownAt` are the maxima. Order: memory's, then the disk-only.
  */
+/** A job's state only moves forward: a terminal record beats a running one whatever the stamps, a kill beats an exit. */
+const STATE_ORDER: Record<JobRecord["state"], number> = { running: 0, exited: 1, killed: 2 };
+
 export function merge(onDisk: RegistryFile, memory: RegistryFile): RegistryFile {
-	const stamps = (job: JobRecord) => job.updatedAt ?? 0;
 	const merged = new Map<string, JobRecord>();
 	for (const job of memory.jobs) merged.set(job.id, job);
 	for (const job of onDisk.jobs) {
 		const mine = merged.get(job.id);
-		if (mine === undefined || stamps(job) > stamps(mine)) merged.set(job.id, job);
+		if (mine === undefined) {
+			merged.set(job.id, job);
+			continue;
+		}
+		const order = STATE_ORDER[job.state] - STATE_ORDER[mine.state];
+		if (order > 0) merged.set(job.id, job.state === "killed" && mine.exit !== undefined && job.exit === undefined ? { ...job, exit: mine.exit } : job);
+		else if (order < 0) continue;
+		else if ((job.updatedAt ?? 0) > (mine.updatedAt ?? 0)) merged.set(job.id, job);
 	}
 	return {
 		version: REGISTRY_VERSION,

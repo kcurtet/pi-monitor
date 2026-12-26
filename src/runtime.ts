@@ -88,6 +88,8 @@ export class MonitorRuntime {
 	private readonly handles = new Map<string, BashJob>();
 	/** The cancel functions of the armed TTL timers, per job. */
 	private readonly ttlTimers = new Map<string, () => void>();
+	/** The jobs this runtime did not start and observes (another session's): their exit is recorded only over a `running` record. */
+	private readonly observed = new Set<string>();
 	private readonly store: RegistryStore;
 	private readonly setTimer: NonNullable<MonitorRuntimeOptions["setTimer"]>;
 	/** When this runtime last shut down (saved in the registry); null until then. */
@@ -177,6 +179,7 @@ export class MonitorRuntime {
 			return { text: formatJobEnded(job, tails, this.now), details: { taskId, attached: false, blocked: false, stalled: false, state: job.state, exit: job.exit ?? null } };
 		}
 		const handle = this.handles.get(taskId) ?? this.observe(job);
+		if (this.observed.has(taskId)) this.replayBlockedFlag(job); // a job of another session: its flag is read from its logs (the record's may be stale)
 		if (this.watches.get(taskId)) {
 			return { text: `${taskId} (${job.description}) already has an active watch — one watch per job. Its notices keep arriving; monitor_stop it first if you want a watch with another policy.`, details: { taskId, attached: false, blocked: job.blocked.blocked, stalled: this.isStalled(job) } };
 		}
@@ -338,7 +341,7 @@ export class MonitorRuntime {
 				this.recordGone(job); // its exit code is unknowable: it ended while no runtime watched it
 				continue;
 			}
-			job.blocked = replayBlocked({ stdout: replayLines(readLastLines(job.logs.stdout)), stderr: replayLines(readLastLines(job.logs.stderr)) });
+			this.replayBlockedFlag(job);
 			if (isPastTtl(job, now)) this.killJob(job, "ttl", now);
 		}
 		for (const job of prunable(this.jobs.list(), now)) {
@@ -453,9 +456,26 @@ export class MonitorRuntime {
 		if (!handle.running) return;
 		const job = this.jobs.get(id);
 		if (!job || job.state !== "running") return;
+		const before = job.blocked.blocked ? job.blocked.question : undefined;
 		const question = feedLine(job.blocked, line);
-		if (question === undefined) return;
+		if (question === undefined) {
+			if (before !== undefined) this.blockedChanged(id); // lowered: a transition of the job's flag, persisted like a raise
+			return;
+		}
+		this.blockedChanged(id);
 		this.watches.get(id)?.core.blocked(question, stream === "stderr" ? `${STDERR_TAG} ${line}` : line);
+	}
+
+	/** The blocked flag as the job's last lines tell it (spec R3): a marker with no later line leaves it up. Used at session start and when attaching to a job this runtime did not start. */
+	private replayBlockedFlag(job: JobRecord): void {
+		if (job.state !== "running") return;
+		job.blocked = replayBlocked({ stdout: replayLines(readLastLines(job.logs.stdout)), stderr: replayLines(readLastLines(job.logs.stderr)) });
+	}
+
+	/** The blocked flag is a fact of the job: every transition (raise, re-raise with a new question, lower) is saved at once with its stamp, so another session never shows a stale ⛔. */
+	private blockedChanged(id: string): void {
+		this.jobs.touch(id, this.now);
+		this.persist();
 	}
 
 	/**
@@ -506,6 +526,11 @@ export class MonitorRuntime {
 
 	private recordExit(id: string, exit: JobExit): void {
 		if (this.shutDown) return; // a dead runtime writes nothing: the next session's reconcile records it
+		this.refresh(); // the record may already be terminal on disk (another session stopped it, a reconcile found it gone): never overwritten from here
+		if (this.jobs.get(id)?.state !== "running") {
+			this.jobs.recordExit(id, exit, this.now); // already terminal: `JobRegistry.recordExit` keeps the state, only `exit` may land
+			return;
+		}
 		this.ttlTimers.get(id)?.();
 		this.ttlTimers.delete(id);
 		this.jobs.recordExit(id, exit, this.now);
@@ -517,6 +542,7 @@ export class MonitorRuntime {
 		const existing = this.handles.get(job.id);
 		if (existing) return existing;
 		const handle = observeJob({ id: job.id, pid: job.pid, pgid: job.pgid, logs: job.logs, pollMs: this.options.pollMs, escalateMs: this.options.escalateMs });
+		this.observed.add(job.id);
 		handle.onExit((exit) => this.recordExit(job.id, exit));
 		handle.onLine((line, stream) => this.onJobLine(handle, job.id, line, stream));
 		this.handles.set(job.id, handle);

@@ -132,3 +132,23 @@ test("detached-jobs notice: lists the jobs still running (elapsed, time to expir
 	assert.match(formatDetachedJobs([running], [], T0)!, /^- mon-1 smoke — running 0s/m);
 	assert.doesNotMatch(formatDetachedJobs([], [ended], T0)!, /Still running/);
 });
+
+test("merge: a job's state is final — a terminal record never loses to a running one whatever the stamps (a stale session's watch/policy touch), killed never loses to exited (the exit is kept), and a kill from memory beats an exit on disk", () => {
+	const killed = record("mon-1", { state: "killed", killReason: "stopped", endedAt: T0 + 1, updatedAt: T0 + 1, watch: { status: "ended", reason: "stopped" } });
+	const runningLater = record("mon-1", { updatedAt: T0 + 5, watch: { status: "ended", reason: "exit" } }); // the owner's watchEnded after the other session's stop
+	let merged = merge({ ...empty(), jobs: [killed] }, { ...empty(), jobs: [runningLater] });
+	assert.equal(merged.jobs[0].state, "killed", "running (even newer) never overwrites a kill");
+	assert.equal(merged.jobs[0].killReason, "stopped");
+	const exited = record("mon-1", { state: "exited", exit: { code: null, signal: "SIGTERM" }, endedAt: T0 + 2, updatedAt: T0 + 2 });
+	merged = merge({ ...empty(), jobs: [killed] }, { ...empty(), jobs: [exited] });
+	assert.equal(merged.jobs[0].state, "killed", "exited (even newer) never overwrites a kill");
+	assert.deepEqual(merged.jobs[0].exit, { code: null, signal: "SIGTERM" }, "the kill keeps the exit it had none of");
+	merged = merge({ ...empty(), jobs: [{ ...killed, exit: { code: null, signal: null } }] }, { ...empty(), jobs: [exited] });
+	assert.deepEqual(merged.jobs[0].exit, { code: null, signal: null }, "a kill that has an exit keeps it");
+	merged = merge({ ...empty(), jobs: [exited] }, { ...empty(), jobs: [runningLater] });
+	assert.equal(merged.jobs[0].state, "exited", "running never overwrites an exit");
+	merged = merge({ ...empty(), jobs: [exited] }, { ...empty(), jobs: [killed] });
+	assert.equal(merged.jobs[0].state, "killed", "and the other way round: memory's kill beats the disk's exit");
+	merged = merge({ ...empty(), jobs: [record("mon-1", { updatedAt: T0 + 9 })] }, { ...empty(), jobs: [killed] });
+	assert.equal(merged.jobs[0].state, "killed", "memory's kill beats a newer running record on disk");
+});
