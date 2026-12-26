@@ -93,6 +93,8 @@ export interface BashWatch {
 	exit(code: number | null, signal: string | null): void;
 	/** End the watch without any notice (monitor_stop); the reason is kept for `onEnded`. */
 	end(reason: string): void;
+	/** The job is being killed for `reason` (its TTL): what is on disk joins one final notice that says so. */
+	exitKilled(reason: string): void;
 	/** Session shutdown: end the watch silently and kill the job's group. */
 	dispose(): void;
 }
@@ -187,6 +189,11 @@ export function watchBashJob(options: BashWatchAttachOptions): BashWatch {
 		},
 		end(reason) {
 			core.dispose(reason);
+		},
+		exitKilled(reason) {
+			if (core.closed) return;
+			job.pollNow();
+			core.finalize(reason);
 		},
 		dispose() {
 			core.dispose("detached");

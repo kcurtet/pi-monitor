@@ -7,6 +7,7 @@
  */
 
 import { questionText } from "./blocked.ts";
+import { formatElapsed } from "./footer.ts";
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, type WatchPolicy } from "./policy.ts";
 import type { LogPaths } from "./paths.ts";
 
@@ -56,13 +57,14 @@ export function formatWatchExpiry(policy: WatchPolicy, noun: "job" | "source" = 
 	return `watch ends in ${seconds(policy.timeoutMs)}s unless the ${noun} exits first — the job itself keeps running`;
 }
 
-export function formatStarted(view: { id: string; description: string; kind: "command" | "websocket"; policy: WatchPolicy; logs: LogPaths | undefined }): string {
+export function formatStarted(view: { id: string; description: string; kind: "command" | "websocket"; policy: WatchPolicy; logs: LogPaths | undefined; ttlMs?: number }): string {
 	const expiry = view.policy.persistent ? formatWatchExpiry(view.policy) : formatWatchExpiry(view.policy, view.kind === "command" ? "job" : "source");
 	const logs = view.logs ? ` Logs: ${view.logs.stdout} (stderr: ${view.logs.stderr}).` : "";
+	const ttl = view.ttlMs === undefined ? "" : ` The job itself is killed after ${formatElapsed(view.ttlMs)} (its TTL — ttl_ms; persistent only means the watch has no deadline).`;
 	const what = view.policy.untilExit
 		? "You will be notified when it exits, at the deadline, and if it blocks or stalls — not on each event (untilExit). Keep working — do not poll or sleep. A notice may arrive while you are waiting for the user — it is not their reply."
 		: "You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply.";
-	return `Monitor started (task ${view.id}, ${view.kind}, ${expiry}).${logs} ${what}${formatQuietPolicy(view.policy, view.kind)}`;
+	return `Monitor started (task ${view.id}, ${view.kind}, ${expiry}).${ttl}${logs} ${what}${formatQuietPolicy(view.policy, view.kind)}`;
 }
 
 /**

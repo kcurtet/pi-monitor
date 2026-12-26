@@ -40,12 +40,13 @@ export function emptyRegistry(): RegistryFile {
 
 /** What a job record looks like once serialised: the same, with `policy.notifyOn` as its source. */
 interface StoredJob extends Omit<JobRecord, "policy"> {
-	policy: JobRecord["policy"] & { notifyOn?: string };
+	policy: Omit<JobRecord["policy"], "notifyOn"> & { notifyOn?: string };
 }
 
 function toStored(job: JobRecord): StoredJob {
 	const { policy, ...rest } = job;
-	return { ...rest, policy: { ...policy, notifyOn: policy.notifyOn?.source } };
+	const { notifyOn, ...quiet } = policy;
+	return { ...rest, policy: { ...quiet, notifyOn: notifyOn?.source } };
 }
 
 function toRecord(stored: StoredJob): JobRecord {

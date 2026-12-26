@@ -77,6 +77,10 @@ export class JobRegistry {
 		return this.jobs.get(id);
 	}
 
+	has(id: string): boolean {
+		return this.jobs.has(id);
+	}
+
 	remove(id: string): void {
 		this.jobs.delete(id);
 	}
