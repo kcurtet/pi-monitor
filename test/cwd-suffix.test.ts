@@ -12,6 +12,7 @@ import { DEFAULT_TIMEOUT_MS } from "../src/policy.ts";
 import { formatJobMonitorsLine, formatJobTail, formatMonitorList } from "../src/registry.ts";
 import { formatAttachResult, formatStopped } from "../src/results.ts";
 import { harness, teardown, waitFor, type Harness } from "./helpers.ts";
+import type { MonitorRuntimeOptions } from "../src/runtime.ts";
 
 /**
  * A job of another directory is named with its directory: ` · [dir]` at the
@@ -51,19 +52,30 @@ function record(id: string, overrides: Partial<JobRecord> = {}): JobRecord {
 	};
 }
 
-/** A session over `dir`'s registry: its jobs are recorded in `cwd`, its own directory (the seam) is `sessionCwd`. */
-function sessionOver(dir: string, cwd: string, sessionCwd: string): Harness {
-	return { ...harness({ logDirectory: dir, cwd, sessionCwd: () => sessionCwd }), dir };
+/** A session over `dir`'s registry: its jobs are recorded in `cwd`, its own directory (the seam) is `sessionCwd`; `overrides` add seams (the clock). */
+function sessionOver(dir: string, cwd: string, sessionCwd: string, overrides: Partial<MonitorRuntimeOptions> = {}): Harness {
+	return { ...harness({ logDirectory: dir, cwd, sessionCwd: () => sessionCwd, ...overrides }), dir };
 }
 
-/** Two sessions over one registry: A started mon-1 (`test`, of A), B started mon-2 (`build`, of B); both run, each watched by its own session. */
-function twoSessions(): { a: Harness; b: Harness } {
+/**
+ * Two sessions over one registry: A started mon-1 (`test`, of A), B started
+ * mon-2 (`build`, of B); both run, each watched by its own session. B's clock
+ * runs through the harness `now` seam: `stepB()` moves it 5 ms on, so that a
+ * stamp B writes afterwards is strictly later than the one A already loaded
+ * from disk. It matters because the registry merge keeps memory on a tie (a
+ * strict `>`): B's start and B's shutdown are one synchronous stretch, and
+ * without the step their two stamps of mon-2 can land in the same millisecond.
+ */
+function twoSessions(): { a: Harness; b: Harness; stepB: () => void } {
 	const a = harness({ cwd: A, sessionCwd: () => A });
 	a.start("sleep 30", { description: "test", persistent: true });
-	const b = sessionOver(a.dir, B, B);
+	let offset = 0;
+	const b = sessionOver(a.dir, B, B, { now: () => Date.now() + offset });
 	b.rt.reconcile();
 	b.start("sleep 30", { description: "build", persistent: true });
-	return { a, b };
+	return { a, b, stepB: () => {
+		offset += 5;
+	} };
 }
 
 const gone = (h: Harness, id: string) => waitFor(() => (groupAlive(h.rt.jobs.get(id)!.pgid) ? undefined : true), `${id} gone`, 6_000);
@@ -79,9 +91,7 @@ test("AC (e) monitor_list and /monitors text: the line of a job of another direc
 	assert.equal(formatJobMonitorsLine(other, 3, now, false, A), `- mon-2 [bash] build — running 5s, watch ended(deadline) · 3 events · ${other.logs.stdout} · ${other.logs.stderr} · [~/dev/b]`);
 	assert.equal(formatJobMonitorsLine(mine, 3, now, false, A), `- mon-1 [bash] test — running 5s, watch attached · 3 events · ${mine.logs.stdout} · ${mine.logs.stderr}`);
 	assert.equal(formatMonitorList(jobs.list(), [], now), ["- mon-1 [bash] test — running 5s, watch attached", "- mon-2 [bash] build — running 5s, watch ended(deadline)"].join("\n"), "no session cwd: the lines of today");
-	const noCwd = record("mon-3");
-	delete (noCwd as { cwd?: string }).cwd;
-	assert.equal(formatMonitorList([noCwd], [], now, undefined, A), "- mon-3 [bash] job mon-3 — running 5s, watch attached");
+	assert.equal(formatMonitorList([record("mon-3", { cwd: undefined })], [], now, undefined, A), "- mon-3 [bash] job mon-3 — running 5s, watch attached", "a record without cwd: no suffix");
 });
 
 test("AC (e) /monitors <id> text: the detail always says `cwd: <dir>` (`~`-abbreviated) under its header — for the session's own job too; a record without cwd says `unknown`", () => {
@@ -89,8 +99,7 @@ test("AC (e) /monitors <id> text: the detail always says `cwd: <dir>` (`~`-abbre
 	const mine = record("mon-1", { description: "test", cwd: A });
 	assert.equal(formatJobTail(other, { stdout: ["a"], stderr: [] }, T0), `mon-2 (build) — running 0s · last 30 lines\ncwd: ~/dev/b\nLast lines of ${other.logs.stdout}:\na`);
 	assert.equal(formatJobTail(mine, { stdout: [], stderr: [] }, T0), `mon-1 (test) — running 0s · last 30 lines\ncwd: ~/dev/a\n(no output yet)`);
-	const noCwd = { ...record("mon-3", { description: "old", cwd: undefined }) };
-	assert.equal(formatJobTail(noCwd, { stdout: [], stderr: [] }, T0), "mon-3 (old) — running 0s · last 30 lines\ncwd: unknown\n(no output yet)");
+	assert.equal(formatJobTail(record("mon-3", { description: "old", cwd: undefined }), { stdout: [], stderr: [] }, T0), "mon-3 (old) — running 0s · last 30 lines\ncwd: unknown\n(no output yet)");
 });
 
 test("AC (f) detached-jobs notice text: every job is listed; the lines of another directory's jobs end with the suffix, running and ended alike", () => {
@@ -123,7 +132,7 @@ test("AC (g) stop and attach texts: a job of another directory is named `mon-2 [
 });
 
 test("AC (e): from the session in A, monitor_list and /monitors end the line of B's job with ` · [~/dev/b]` (on /monitors after the log paths) and leave A's job as it is; from B the suffix is on mon-1; /monitors <id> always says `cwd:`", { timeout: 20_000 }, async () => {
-	const { a, b } = twoSessions();
+	const { a, b, stepB } = twoSessions();
 	const list = a.rt.list().text.split("\n");
 	assert.equal(list.length, 2);
 	assert.match(list[0], /^- mon-1 \[bash\] test — running \d+s, watch attached$/, "the session's own job: no suffix");
@@ -136,6 +145,7 @@ test("AC (e): from the session in A, monitor_list and /monitors end the line of 
 	// B's reconcile detached every loaded watch on disk: from B, A's job reads `ended(detached)` although A watches it (the status is the last writer's).
 	assert.match(fromB[0], /^- mon-1 \[bash\] test — running \d+s, watch ended\(detached\) · \[~\/dev\/a\]$/);
 	assert.match(fromB[1], /^- mon-2 \[bash\] build — running \d+s, watch attached$/);
+	stepB(); // B's shutdown re-stamps mon-2: strictly later than the start stamp A already loaded, or A's refresh keeps its `attached` copy (a tie favours memory)
 	b.rt.shutdown(); // B's watch detaches: on disk `watch ended(detached)`, the job goes on
 	assert.match(a.rt.list().text.split("\n")[1], /^- mon-2 \[bash\] build — running \d+s, watch ended\(detached\) · \[~\/dev\/b\]$/);
 	const detail = a.rt.detail("mon-2").text.split("\n");
