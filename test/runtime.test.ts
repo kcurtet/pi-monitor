@@ -8,6 +8,7 @@ import { formatFooter } from "../src/footer.ts";
 import { groupAlive } from "../src/job.ts";
 import { BLOCKED_INSTRUCTION, renderNotice } from "../src/notice.ts";
 import { logPaths } from "../src/paths.ts";
+import { parse } from "../src/registry-file.ts";
 import { resolveWatchPolicy } from "../src/policy.ts";
 import { MonitorRuntime, type MonitorRuntimeOptions } from "../src/runtime.ts";
 import { WatchCore, type Notice } from "../src/watch-core.ts";
@@ -100,7 +101,7 @@ test("AC (b): on a job whose watch ended at the deadline, monitor_attach deliver
 	// t2 is written 1.0 s after the start: a 1.5 s deadline leaves it 500 ms to reach the disk.
 	const started = h.start(TICKER, { timeout_ms: 1_500 });
 	const id = started.details.taskId;
-	assert.match(started.text, /^Monitor started \(task mon-1, command, watch ends in 2s unless the job exits first — the job itself keeps running\)\. Logs: .*mon-1\.stdout\.log \(stderr: .*mon-1\.stderr\.log\)\./);
+	assert.match(started.text, /^Monitor started \(task mon-1, command, watch ends in 2s unless the job exits first — the job itself keeps running\)\. The job itself is killed after 24h 00m \(its TTL, ttl_ms\)\. Logs: .*mon-1\.stdout\.log \(stderr: .*mon-1\.stderr\.log\)\./);
 	const first = await waitFor(() => h.finals().find((n) => n.reason === "deadline"), "the first deadline notice");
 	const pgid = h.rt.jobs.get(id)!.pgid;
 	assert.equal(groupAlive(pgid), true, "the job survived its watch's deadline");
@@ -180,8 +181,8 @@ test("AC (d): two running jobs → monitor_stop({ taskId: \"all\" }) → both pr
 	assert.equal(h.notices.length, 0, "no notice at all — a stop is silent");
 	const ranFor = Math.round((h.rt.jobs.get("mon-1")!.endedAt! - h.rt.jobs.get("mon-1")!.startedAt) / 1000);
 	assert.equal(h.rt.list().text, [
-		`- mon-1 [bash] tree one — killed after ${ranFor}s, watch ended(stopped)`,
-		`- mon-2 [bash] tree two — killed after ${ranFor}s, watch ended(stopped)`,
+		`- mon-1 [bash] tree one — killed(stopped) after ${ranFor}s, watch ended(stopped)`,
+		`- mon-2 [bash] tree two — killed(stopped) after ${ranFor}s, watch ended(stopped)`,
 	].join("\n"));
 	await waitFor(() => (h.rt.jobs.get("mon-1")!.exit ? true : undefined), "the kill to land");
 	assert.deepEqual(h.rt.jobs.get("mon-1")!.exit, { code: null, signal: "SIGTERM" });
@@ -261,12 +262,12 @@ test("monitor_stop: a detached job (watch ended, still running) is killed and it
 
 	const again = h.rt.stop({ taskId: "mon-1" });
 	assert.equal(again.details.stopped.length, 0);
-	assert.match(again.text, /^mon-1 \(desc\) already ended \(killed after \d+s\); nothing to stop\.$/);
+	assert.match(again.text, /^mon-1 \(desc\) already ended \(killed\(stopped\) after \d+s\); nothing to stop\.$/);
 	assert.match(h.rt.stop({ taskId: "mon-404" }).text, /^No running monitor with taskId mon-404\. Use monitor_list to see running watches\.$/);
 	assert.equal(h.notices.filter((n) => n.isFinal).length, 1, "only the deadline notice was ever sent");
 });
 
-test("session shutdown kills every running job, watched or not, and sends no notice", { timeout: 20_000 }, async () => {
+test("session shutdown detaches every watch, kills nothing and sends no notice: the jobs outlive the session and the registry records the shutdown (ticket #8 — the `&` orphan included, by design: the next session's reconcile or the TTL ends it)", { timeout: 20_000 }, async () => {
 	const h = harness();
 	h.start("sleep 30", { timeout_ms: 300 }); // will be detached at the deadline
 	h.start("sleep 30"); // watched
@@ -274,11 +275,16 @@ test("session shutdown kills every running job, watched or not, and sends no not
 	const pgidsHere = [1, 2].map((n) => h.rt.jobs.get(`mon-${n}`)!.pgid);
 	const finalsBefore = h.finals().length;
 	h.rt.shutdown();
-	await Promise.all(pgidsHere.map((pgid) => waitGroupGone(pgid, 3_000)));
 	await sleep(150);
 	assert.equal(h.finals().length, finalsBefore, "no notice on shutdown");
 	assert.equal(h.rt.watches.size, 0);
-	assert.equal(h.rt.stop({ taskId: "all" }).details.stopped.length, 0, "nothing is running after shutdown");
+	assert.deepEqual([1, 2].map((n) => h.rt.jobs.get(`mon-${n}`)!.watch), [{ status: "ended", reason: "deadline" }, { status: "ended", reason: "detached" }], "the attached watch ended detached (the other one had ended at its deadline before)");
+	for (const pgid of pgidsHere) assert.equal(groupAlive(pgid), true, "no job is killed at shutdown");
+	const onDisk = parse(readFileSync(join(h.dir, "jobs.json"), "utf8"))!;
+	assert.equal(typeof onDisk.lastShutdownAt, "number");
+	assert.deepEqual(onDisk.jobs.map((job) => job.state), ["running", "running"]);
+	// The processes go on; this test ends them (teardown kills by pgid too).
+	for (const pgid of pgidsHere) process.kill(-pgid, "SIGKILL");
 });
 
 test("spawn failure at the runtime level (log directory under a regular file → ENOTDIR) → no job record and no watch left; monitor_attach and monitor_stop answer, and the error notice is the only one", { timeout: 20_000 }, async () => {
@@ -338,7 +344,7 @@ test("AC (a) blocked: a job prints ::monitor-blocked:: <question> → exactly on
 
 	h.rt.stop({ taskId: "all" });
 	await waitGroupGone(pgid, 2_000);
-	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — killed after \d+s, watch ended\(stopped\)$/, "a killed job is no longer blocked");
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — killed\(stopped\) after \d+s, watch ended\(stopped\)$/, "a killed job is no longer blocked");
 	assert.equal(h.blocked().length, 1);
 });
 
@@ -475,13 +481,13 @@ test("blocked: a marker printed while monitor_stop's SIGTERM is pending (the job
 	await waitFor(() => h.notices.find((n) => !n.isFinal && n.reason === undefined && n.lines.includes("ready")), "the ready event");
 	const pgid = h.rt.jobs.get("mon-1")!.pgid;
 	h.rt.stop({ taskId: "mon-1" });
-	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — killed after \d+s, watch ended\(stopped\)$/);
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — killed\(stopped\) after \d+s, watch ended\(stopped\)$/);
 	// The job ignores SIGTERM, prints the marker 0.5 s in and is SIGKILLed at 2 s: the line is read while the record says `killed`.
 	await waitFor(() => (readFileSync(logsOf(h).stdout, "utf8").includes("::monitor-blocked:: Q5?") ? true : undefined), "the marker on disk", 3_000);
 	await sleep(200);
 	assert.equal(groupAlive(pgid), true, "the job is still dying, not gone");
 	assert.equal(h.rt.jobs.get("mon-1")!.blocked.blocked, false, "a killed job does not raise its flag again");
-	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — killed after \d+s, watch ended\(stopped\)$/, "no `blocked:` on a job being killed");
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — killed\(stopped\) after \d+s, watch ended\(stopped\)$/, "no `blocked:` on a job being killed");
 	assert.equal(h.blocked().length, 0, "no blocked notice");
 	await waitGroupGone(pgid, 6_000);
 	assert.equal(h.rt.jobs.get("mon-1")!.state, "killed");
@@ -548,7 +554,7 @@ test("AC (g): /monitors <id> with no stderr output shows stdout only; a job with
 
 	const unknown = h2.rt.detail("mon-9");
 	assert.deepEqual(unknown.details, { taskId: "mon-9", found: false });
-	assert.equal(unknown.text, "No job with taskId mon-9. /monitors lists the jobs of this session.");
+	assert.equal(unknown.text, "No job with taskId mon-9. /monitors lists the jobs of the registry.");
 	const ws = h2.rt.detail("mon-404");
 	assert.equal(ws.details.found, false);
 });
@@ -572,7 +578,8 @@ test("isStalled ignores a dead job even if its watch flag is up (pins the state 
 	const h = harness();
 	const now = Date.now();
 	// State built by hand (no process): the record says killed, a watch is still registered for it with its flag up — the state of the SIGTERM→SIGKILL window, or of a bug.
-	h.rt.jobs.add({ id: "mon-7", description: "dead", command: "sleep 30", cwd: "/tmp", pid: 1, pgid: 1, startedAt: now - 5_000, state: "killed", exit: { code: null, signal: "SIGTERM" }, endedAt: now - 1_000, logs: logPaths(h.dir, "mon-7"), policy: resolveWatchPolicy({ stallMs: 1_000 }), blocked: notBlocked(), watch: { status: "attached" } });
+	// endedAt is `now` (taken after the runtime's boot): the footer shows outcomes since the boot, and this test reads the flag through the footer source.
+	h.rt.jobs.add({ id: "mon-7", description: "dead", command: "sleep 30", cwd: "/tmp", pid: 1, pgid: 1, startedAt: now - 5_000, state: "killed", exit: { code: null, signal: "SIGTERM" }, endedAt: now, logs: logPaths(h.dir, "mon-7"), policy: resolveWatchPolicy({ stallMs: 1_000 }), blocked: notBlocked(), watch: { status: "attached" } });
 	const core = new WatchCore({ id: "mon-7", description: "dead", kind: "bash", deliver: () => {} });
 	h.rt.watches.add({ core, bash: { core, stalled: true } as unknown as BashWatch });
 	assert.equal(h.rt.footerJobs().find((job) => job.id === "mon-7")!.stalled, false, "a dead job is never stalled, whatever its watch says");

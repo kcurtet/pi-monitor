@@ -148,7 +148,7 @@ test("AC (g): ttl_ms 3600000 with timeout_ms 7200000 → the deadline is clamped
 	assert.equal(started.details.timeoutMs, 3_600_000, "the watch deadline is clamped to the job's TTL");
 	assert.equal(started.details.ttlMs, 3_600_000);
 	assert.ok(started.details.expiresAt! >= before + 3_600_000 && started.details.expiresAt! <= Date.now() + 3_600_000, "expiresAt = startedAt + ttlMs");
-	assert.match(started.text, /The job itself is killed after 1h 00m \(its TTL — ttl_ms; persistent only means the watch has no deadline\)\./);
+	assert.match(started.text, /The job itself is killed after 1h 00m \(its TTL, ttl_ms\)\./);
 	const job = h.rt.jobs.get("mon-1")!;
 	assert.equal(job.policy.timeoutMs, 3_600_000);
 	assert.equal(job.ttlMs, 3_600_000);

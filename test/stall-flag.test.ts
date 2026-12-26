@@ -67,7 +67,7 @@ test("a stalled job that exits or is stopped is never listed as stalled; a blank
 	assert.equal(stalledFlag(h2), true);
 	await h2.stopAll();
 	assert.equal(stalledFlag(h2), false, "a killed job is never stalled");
-	assert.match(h2.rt.list().text, /^- mon-1 \[bash\] desc — killed after \d+s, watch ended\(stopped\)$/);
+	assert.match(h2.rt.list().text, /^- mon-1 \[bash\] desc — killed\(stopped\) after \d+s, watch ended\(stopped\)$/);
 });
 
 test("AC (f) quiet: no stallMs → a silent job raises nothing: no notice, no flag, the normal list line", { timeout: 20_000 }, async () => {
