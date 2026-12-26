@@ -443,3 +443,40 @@ test("blocked: a marker read while the job exits is no blocked notice (the job i
 	h2.rt.stop({ taskId: "all" });
 	await waitGroupGone(h2.rt.jobs.get("mon-1")!.pgid, 2_000);
 });
+
+test("blocked: a blank line after the marker is not output — the flag stays up until a real line comes (a blank line is no event, as in the watch)", { timeout: 20_000 }, async () => {
+	const h = harness();
+	h.start(`echo "::monitor-blocked:: Q4?"; echo; echo " "; sleep 1.5; echo working; sleep 30`, { persistent: true });
+	await waitFor(() => h.blocked()[0], "the blocked notice");
+	// The blank lines are read in the marker's own poll; ~1 s of polls follow before `working` (1.5 s in). Every one must see the flag up.
+	const samples = new Set<boolean>();
+	for (let i = 0; i < 25; i++) {
+		samples.add(h.rt.jobs.get("mon-1")!.blocked.blocked);
+		await sleep(40);
+	}
+	assert.deepEqual([...samples], [true], "a blank line does not lower the flag");
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — running \d+s, blocked: Q4\?, watch attached$/);
+	assert.equal(h.blocked().length, 1);
+	await waitFor(() => (/, watch attached$/.test(h.rt.list().text) ? true : undefined), "the flag to go down with the real line", 3_000);
+	assert.equal(groupAlive(h.rt.jobs.get("mon-1")!.pgid), true);
+	h.rt.stop({ taskId: "all" });
+	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
+});
+
+test("blocked: a marker printed while monitor_stop's SIGTERM is pending (the job ignores it; read before the SIGKILL) is no raise — a job being killed is never blocked", { timeout: 20_000 }, async () => {
+	const h = harness({ escalateMs: 2_000 });
+	h.start(`trap '' TERM; echo ready; sleep 0.5; echo "::monitor-blocked:: Q5?"; sleep 30`, { persistent: true });
+	await waitFor(() => h.notices.find((n) => !n.isFinal && n.reason === undefined && n.lines.includes("ready")), "the ready event");
+	const pgid = h.rt.jobs.get("mon-1")!.pgid;
+	h.rt.stop({ taskId: "mon-1" });
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — killed after \d+s, watch ended\(stopped\)$/);
+	// The job ignores SIGTERM, prints the marker 0.5 s in and is SIGKILLed at 2 s: the line is read while the record says `killed`.
+	await waitFor(() => (readFileSync(logsOf(h).stdout, "utf8").includes("::monitor-blocked:: Q5?") ? true : undefined), "the marker on disk", 3_000);
+	await sleep(200);
+	assert.equal(groupAlive(pgid), true, "the job is still dying, not gone");
+	assert.equal(h.rt.jobs.get("mon-1")!.blocked.blocked, false, "a killed job does not raise its flag again");
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — killed after \d+s, watch ended\(stopped\)$/, "no `blocked:` on a job being killed");
+	assert.equal(h.blocked().length, 0, "no blocked notice");
+	await waitGroupGone(pgid, 6_000);
+	assert.equal(h.rt.jobs.get("mon-1")!.state, "killed");
+});

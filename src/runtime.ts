@@ -268,13 +268,16 @@ export class MonitorRuntime {
 	 * One line of a running job, from either log, watched or not: it feeds the
 	 * job's blocked flag (`./blocked.ts`); a raise becomes a `blocked` notice
 	 * only through an attached watch. A line read while the job is exiting
-	 * (its last poll) is no raise: the exit notice carries it, and nobody can
-	 * answer a process that is gone.
+	 * (its last poll) or being killed (between monitor_stop and its close, the
+	 * SIGTERM→SIGKILL window) is no raise: the exit notice carries it, and
+	 * nobody can answer a process that is going. A blank line is no output at
+	 * all (the watch treats it as no event too): it neither raises nor lowers.
 	 */
 	private onJobLine(handle: BashJob, id: string, line: string, stream: JobStream): void {
+		if (!line.trim()) return;
 		if (!handle.running) return;
 		const job = this.jobs.get(id);
-		if (!job) return;
+		if (!job || job.state !== "running") return;
 		const question = feedLine(job.blocked, line);
 		if (question === undefined) return;
 		this.watches.get(id)?.core.blocked(question, stream === "stderr" ? `${STDERR_TAG} ${line}` : line);

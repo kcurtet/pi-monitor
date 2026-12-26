@@ -30,6 +30,15 @@ test("AC (b) pure: a marker raises the flag, any later line lowers it, a later m
 	assert.deepEqual(flag, { blocked: true, question: "Second question?" });
 });
 
+test("pure flag: a blank line is a line like any other — it lowers the flag here; the runtime never feeds one (a blank line is not output, see test/runtime.test.ts)", () => {
+	// The one definition: what counts as output is decided by the glue (`runtime.onJobLine` filters blank lines
+	// before feeding); this module stays a pure function of the lines it is given.
+	const flag = notBlocked();
+	feedLine(flag, "::monitor-blocked:: Q?");
+	assert.equal(feedLine(flag, ""), undefined);
+	assert.deepEqual(flag, { blocked: false, question: undefined }, "a blank line lowers the pure flag");
+});
+
 test("a marker right after a marker is new output too: the flag goes up again with the latest question", () => {
 	const flag = notBlocked();
 	feedLine(flag, "::monitor-blocked:: First?");
