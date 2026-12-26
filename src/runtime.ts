@@ -186,6 +186,7 @@ export class MonitorRuntime {
 			if (watch.bash) watch.bash.dispose();
 			else this.endWs(watch, "detached");
 		}
+		// Every handle on purpose, exited leaders included: their group still holds the orphan of a `cmd &`, which must not outlive the session.
 		for (const handle of this.handles.values()) handle.kill();
 		this.handles.clear();
 		this.watches.clear();
