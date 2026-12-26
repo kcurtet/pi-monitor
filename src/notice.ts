@@ -5,6 +5,7 @@
  * Tool result texts live in `./results.ts`.
  */
 
+import { questionText } from "./blocked.ts";
 import type { JobExit } from "./jobs.ts";
 import type { LogPaths } from "./paths.ts";
 import { MAX_EVENTS_PER_NOTICE, MAX_LINE_LENGTH } from "./policy.ts";
@@ -14,6 +15,13 @@ import { formatJobState, type JobStateView } from "./registry.ts";
 export interface NoticeStats {
 	eventCount: number;
 	dropped: number;
+}
+
+/** What `renderNotice` needs beyond the notice itself. */
+export interface RenderOptions {
+	now?: number;
+	/** The marker's question of a `blocked` notice. */
+	question?: string;
 }
 
 /** The line every notice of a command watch ends with: where the full output is. */
@@ -34,9 +42,11 @@ export interface NoticeView {
 	logs?: LogPaths;
 }
 
-/** The text of one notice (events or final) for a watch — the glue's `sendMessage` content. */
-export function renderNotice(watch: NoticeView, lines: string[], isFinal: boolean, reason: string | undefined, now = Date.now()): string {
-	return isFinal ? formatFinalNotice(watch, lines, reason, now) : formatEventsNotice(watch, lines);
+/** The text of one notice (events, blocked or final) for a watch — the glue's `sendMessage` content. */
+export function renderNotice(watch: NoticeView, lines: string[], isFinal: boolean, reason: string | undefined, options: RenderOptions = {}): string {
+	if (isFinal) return formatFinalNotice(watch, lines, reason, options.now ?? Date.now());
+	if (reason === "blocked" && options.question !== undefined) return formatBlockedNotice(watch, options.question, lines.at(-1) ?? "");
+	return formatEventsNotice(watch, lines);
 }
 
 function withLogPath(body: string, logs: LogPaths | undefined): string {
@@ -84,6 +94,25 @@ export function formatFinalNotice(watch: NoticeView, lines: string[], reason: st
 /** Why a watched process ended, as worded in the final notice. */
 export function exitReason(code: number | null, signal: string | null): string {
 	return code === 0 ? "exited cleanly" : `exited (${signal ?? `code ${code}`})`;
+}
+
+/**
+ * The instruction every blocked notice carries (spec R6): the job is left
+ * running, the agent asks, and the answer decides between a re-run with it
+ * and the user running the step.
+ */
+export const BLOCKED_INSTRUCTION =
+	"ask the user in chat; do not kill or re-run the job before the answer; once the answer arrives, either monitor_stop the job and re-run it with the answer, or have the user run the step. The job is left running meanwhile.";
+
+/**
+ * The blocked notice (not final: the watch goes on and will still report the
+ * exit or the deadline): the question, the instruction, the log paths, and
+ * the marker line itself — tagged when it came from stderr — as the last line.
+ */
+export function formatBlockedNotice(watch: NoticeView, question: string, line: string): string {
+	const header = `[Monitor ${watch.id} — ${watch.description}] Blocked: ${questionText(question)}`;
+	const logLine = formatLogPathLine(watch.logs);
+	return [header, BLOCKED_INSTRUCTION, ...(logLine ? [logLine] : []), truncateLine(line)].join("\n");
 }
 
 /**

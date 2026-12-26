@@ -16,8 +16,10 @@ export interface Notice {
 	/** The lines this notice carries. */
 	lines: string[];
 	isFinal: boolean;
-	/** `exited …` / `deadline` / `error` / `socket closed` … */
+	/** `exited …` / `deadline` / `error` / `socket closed` …; `blocked` for the blocked notice (not final). */
 	reason: string | undefined;
+	/** The marker's question (`blocked` notices). */
+	question?: string;
 }
 
 export interface WatchCoreOptions {
@@ -72,11 +74,22 @@ export class WatchCore {
 		return this.events.pending.length;
 	}
 
-	/** One output line becomes one event; ignored once the watch has ended. */
-	push(line: string): void {
+	/** One output line becomes one event; ignored once the watch has ended. `keep` exempts it from the overflow cap (a blocked marker). */
+	push(line: string, keep = false): void {
 		if (this.closed) return;
-		this.events.push(line);
+		this.events.push(line, keep);
 		this.scheduleFlush();
+	}
+
+	/**
+	 * The blocked notice: delivered at once (not batched, not final — the watch
+	 * goes on and still reports the exit or the deadline). The job side decides
+	 * when (it owns the flag, once per silent period); ignored once the watch
+	 * has ended.
+	 */
+	blocked(question: string, line: string): void {
+		if (this.closed) return;
+		this.deliver({ watch: this, lines: [line], isFinal: false, reason: "blocked", question });
 	}
 
 	/** Deliver the pending lines now (the 2 s batch timer calls this). */

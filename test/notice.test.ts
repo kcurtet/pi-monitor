@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
 	exitReason,
+	formatBlockedNotice,
 	formatEventBody,
 	formatEventsNotice,
 	formatFinalNotice,
@@ -98,11 +99,38 @@ test("deadline notice (ws watch): no job behind it — the v0.1 re-arm hint stay
 	);
 });
 
-test("renderNotice: the glue's entry point — events vs final, with the watch's kind and pid", () => {
-	const events = renderNotice(bash, ["x"], false, undefined, STARTED_AT + 10);
+test("renderNotice: the glue's entry point — events vs final, with the watch's kind and pid; a non-final `blocked` notice renders the blocked text", () => {
+	const events = renderNotice(bash, ["x"], false, undefined, { now: STARTED_AT + 10 });
 	assert.ok(events.startsWith("[Monitor mon-1 — build] 1 new event(s) (total 3):"));
-	const final = renderNotice(bash, [], true, "deadline", STARTED_AT + 600_000);
+	const final = renderNotice(bash, [], true, "deadline", { now: STARTED_AT + 600_000 });
 	assert.ok(final.includes("still running (pid 4242)"));
+	const blocked = renderNotice(bash, ["[stderr] ::monitor-blocked:: Q2?"], false, "blocked", { question: "Q2?" });
+	assert.ok(blocked.startsWith("[Monitor mon-1 — build] Blocked: Q2?\n"), blocked);
+	assert.ok(blocked.endsWith("[stderr] ::monitor-blocked:: Q2?"), "the marker line, tagged, is the last line");
+});
+
+test("AC (a) text: the blocked notice — header with the question, the instruction to ask the user, the log paths, the marker line last", () => {
+	const text = formatBlockedNotice(bash, "Deploy to prod? [y/n]", "::monitor-blocked:: Deploy to prod? [y/n]");
+	assert.equal(
+		text,
+		[
+			"[Monitor mon-1 — build] Blocked: Deploy to prod? [y/n]",
+			"ask the user in chat; do not kill or re-run the job before the answer; once the answer arrives, either monitor_stop the job and re-run it with the answer, or have the user run the step. The job is left running meanwhile.",
+			`Full output: ${bash.logs!.stdout} (stderr: ${bash.logs!.stderr})`,
+			"::monitor-blocked:: Deploy to prod? [y/n]",
+		].join("\n"),
+	);
+	assert.ok(!text.includes("Keep working"), "a blocked job is a thing to act on, not background noise");
+	assert.ok(!text.includes("Watch ended"), "not a final notice: the watch goes on");
+});
+
+test("blocked notice: a bare marker shows (no question); a long marker line is cut to the per-notice cap; no log files → no log line", () => {
+	assert.ok(formatBlockedNotice(bash, "", "::monitor-blocked::").startsWith("[Monitor mon-1 — build] Blocked: (no question)\n"));
+	const long = `::monitor-blocked:: ${"q".repeat(600)}`;
+	assert.ok(formatBlockedNotice(bash, "q".repeat(600), long).endsWith("q".repeat(MAX_LINE_LENGTH - "::monitor-blocked:: ".length) + "…"), "the 620-char line is cut to 500 chars: the marker plus 480 of its question");
+	const wsText = formatBlockedNotice(ws, "Q?", "::monitor-blocked:: Q?");
+	assert.equal(wsText.split("\n").length, 3);
+	assert.ok(!wsText.includes("Full output"));
 });
 
 test("exitReason: code 0 is a clean exit, otherwise the signal or the code is named", () => {
@@ -158,6 +186,13 @@ test("tool result text: monitor started (id, logs, expiry), attached (policy, no
 		attached,
 		"Attached to job mon-1 (d, running 12s): its new output from now on is delivered as events (nothing is replayed — read the log files for earlier output), then one notice when it exits. " +
 		"Watch ends in 60s unless the job exits first — the job itself keeps running. Keep working — do not poll or sleep.",
+	);
+	const blocked = formatAttachResult({ id: "mon-1", description: "d", policy: { timeoutMs: 60_000, persistent: false }, runningMs: 12_000, blocked: "Deploy to prod? [y/n]" });
+	assert.equal(
+		blocked,
+		attached +
+			" The job is blocked: Deploy to prod? [y/n]. Ask the user in chat; do not kill or re-run the job before the answer; once it arrives, monitor_stop it and re-run it with the answer, or have the user run the step.",
+		"AC (d) text: attaching to a blocked job says so with the question and the short instruction, after the normal attach text",
 	);
 
 	assert.equal(formatStopped({ id: "mon-1", description: "d", kind: "job" }), "Stopped mon-1 (d): its process group was signalled (SIGTERM, SIGKILL after 5 s) and its watch ended without a notice.");

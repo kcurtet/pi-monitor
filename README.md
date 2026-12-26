@@ -13,14 +13,31 @@ A **job** is the process `monitor` started (its own process group, output in two
 - **Attaching to an ended job** returns its exit (`exit 0`, `signal SIGTERM`, …) and its last lines instead, and creates no watch: the last 15 lines of each log file (the per-notice cap), each cut to 500 characters, stderr tagged `[stderr]`. Jobs stay listed for the rest of the session after they end.
 - **`monitor_stop` is the only way to kill a job on request.** It signals the whole process group (SIGTERM, SIGKILL after 5 s) and ends the watch *silently* — there is no "stopped" notice, and events still pending at that moment are dropped on purpose (an explicit stop asks for no notice; the log files are the source of truth). `taskId: "all"` stops every running job and WebSocket watch; with nothing running it says so. A job that already ended has nothing to stop: its watch ended with it, and a background child it left behind is not killed on request (see `&` below). Leaving the session is the other way a job ends: `session_shutdown` kills every job started in the session, watched or not, orphans of `&` included — the durable-registry ticket changes that.
 
+## Blocked: asking the user for a decision
+
+A job's stdin is closed, so a command that needs a human decision cannot ask. A wrapper that must wait for a person prints the marker and **keeps running** (it never exits on it):
+
+```
+::monitor-blocked:: Deploy to prod? [y/n]
+```
+
+- A line matching `^::monitor-blocked::\s*(.*)$` on **stdout or stderr** marks the **job** blocked with the captured question. Detection is job-level: it happens whether or not a watch is attached (the job's logs are read for the job's whole life), so `monitor_list` / `/monitors` always show it (`running 12s, blocked: Deploy to prod? [y/n], watch attached`).
+- The **`blocked` notice** is sent only while a watch is attached, at once: the question, the instruction below, the log paths, and the marker line itself (tagged `[stderr] ` when it came from stderr). It is not a final notice — the watch stays attached and still reports the exit or the deadline.
+- The flag clears when the job prints anything after the marker (a blank line is not output: it does not clear it); a later marker raises it again with a new notice (once per silent period). Blocked lines are never dropped by the overflow cap.
+- The job is **never** killed or paused by the protocol: `monitor_stop` it only once the answer arrived. `monitor_attach` on a blocked job reports it as blocked with its question (and attaches a normal watch).
+
+What the agent does with a `Blocked:` notice (the notice carries this instruction verbatim): *ask the user in chat; do not kill or re-run the job before the answer; once the answer arrives, either `monitor_stop` the job and re-run it with the answer, or have the user run the step. The job is left running meanwhile.* There is no answer file: v1 asks in chat and re-runs.
+
+Rules that go with it: the job's stdin is closed (`stdio: "ignore"`), so prefer non-interactive flags (`--yes`, `--force`, `DEBIAN_FRONTEND=noninteractive`) or ask the user to run the step themselves; secrets never travel through chat — never put a password or token in a command, a reply or an answer to a blocked job.
+
 ## Tools
 
 | Tool | Purpose |
 |---|---|
-| `monitor` | Start a job and its watch (`command` XOR `ws`), with `description`, `timeout_ms` (default 10 min, max 24 h; ends the watch only, the job keeps running) or `persistent` (no watch deadline) |
-| `monitor_attach` | Watch a running job of this session again (`taskId`, optional `timeout_ms` / `persistent`; without them the job's last policy); an ended job answers with its exit and last lines |
+| `monitor` | Start a job and its watch (`command` XOR `ws`), with `description`, `timeout_ms` (default 10 min, max 24 h; ends the watch only, the job keeps running) or `persistent` (no watch deadline). A job that prints `::monitor-blocked:: <question>` is reported blocked (see above) |
+| `monitor_attach` | Watch a running job of this session again (`taskId`, optional `timeout_ms` / `persistent`; without them the job's last policy); a blocked job is reported as such with its question; an ended job answers with its exit and last lines |
 | `monitor_stop` | Kill a job by `taskId` — its whole process group (SIGTERM, SIGKILL after 5 s), no notice — or `"all"` for every running monitor |
-| `monitor_list` | List the session's jobs, running first, each with its watch status (`attached` / `ended(deadline)` / …) and the exit of the ended ones; then the WebSocket watches |
+| `monitor_list` | List the session's jobs, running first, each with its watch status (`attached` / `ended(deadline)` / …), `blocked: <question>` while a job is blocked, and the exit of the ended ones; then the WebSocket watches |
 
 `/monitors` lists the same from the UI. Events are batched (≤2s) and capped per notification; overflow drops oldest lines and reports the drop count.
 
@@ -40,14 +57,15 @@ src/policy.ts        pure: constants (deadlines, caps) + watch policy resolution
 src/jobs.ts          pure: the job registry — one record per job (state, exit, last watch policy, watch status)
 src/task-id.ts       pure: `mon-N` id assignment
 src/event-buffer.ts  pure: pending lines, drop-oldest cap, dropped count
-src/notice.ts        pure: notification text (events, exit, deadline) + the log-path line, last lines
-src/results.ts       pure: the text of the tool results (monitor, monitor_attach, monitor_stop)
+src/notice.ts        pure: notification text (events, blocked, exit, deadline) + the log-path line, last lines
+src/results.ts       pure: the text of the tool results (monitor, monitor_attach, monitor_stop) and the tool descriptions / prompt guidelines
 src/paths.ts         pure: log directory and per-job log file paths
-src/watch-core.ts    pure: watch lifecycle shared by command and ws watches (batching, deadline, final notice)
+src/blocked.ts       pure: the blocked protocol — the `::monitor-blocked::` marker and the job flag it raises (once per silent period)
+src/watch-core.ts    pure: watch lifecycle shared by command and ws watches (batching, deadline, blocked notice, final notice)
 src/registry.ts      pure: attached watches map + the monitor_list and /monitors text
 src/job.ts           Node: detached spawn with log file descriptors, process-group kill
-src/bash-job.ts      Node: a started job observed for its whole life (exit listeners, kill) — outlives its watches
-src/bash-watch.ts    Node: a watch on a bash job = two tailers + watch core (start a job, or attach to a running one)
+src/bash-job.ts      Node: a started job observed for its whole life — it reads its own two logs (onLine, watch or not), exit listeners, kill
+src/bash-watch.ts    Node: a watch on a bash job = a subscription to the job's lines + watch core (start a job, or attach to a running one)
 src/runtime.ts       Node: the session's jobs + watches; the operations behind the tools (deliver injected)
 src/tail.ts          Node: file tailer (polling; restarts from 0 if the file is deleted or replaced), last-lines read
 test/*.test.ts       node --test on the pure modules, plus real-process tests (≈13 s)

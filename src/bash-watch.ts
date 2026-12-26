@@ -1,23 +1,24 @@
 /**
- * A watch on a bash job (Node only, no pi): two tailers (`./tail.ts`) feed the
- * job's log files into the watch core, which turns exit / deadline / stop into
- * the core's single final notice. The glue only supplies `deliver`.
+ * A watch on a bash job (Node only, no pi): the job's lines (`./bash-job.ts`
+ * reads its logs for its whole life) feed the watch core, which batches them
+ * and turns exit / deadline / stop into the core's single final notice. The
+ * glue only supplies `deliver`.
  *
- * A watch is a subscription to a job (`./bash-job.ts`), not the job's owner:
- * `createBashWatch` starts a job and watches it (what `monitor` does);
- * `watchBashJob` watches a job that already runs, from the current end of its
- * logs (what `monitor_attach` does). Both end at the deadline and leave the
- * job running; only `BashJob.kill()` ends the job.
+ * A watch is a subscription to a job, not the job's owner: `createBashWatch`
+ * starts a job and watches it (what `monitor` does); `watchBashJob` watches a
+ * job that already runs, from its current output (what `monitor_attach`
+ * does). Both end at the deadline and leave the job running; only
+ * `BashJob.kill()` ends the job.
  *
  * Notice lines: stdout lines as written; stderr lines prefixed `[stderr] `
- * (the tag is applied here, where the two files are merged into one stream).
+ * (the tag is applied here, where the two streams are merged into one). A
+ * `::monitor-blocked::` marker line is never dropped by the overflow cap.
  */
 
-import { startBashJob, type BashJob } from "./bash-job.ts";
-import type { LogOffsets } from "./job.ts";
+import { startBashJob, type BashJob, type JobStream } from "./bash-job.ts";
+import { markerQuestion } from "./blocked.ts";
 import { exitReason } from "./notice.ts";
 import type { LogPaths } from "./paths.ts";
-import { DEFAULT_POLL_MS, FileTailer } from "./tail.ts";
 import { WatchCore, type WatchCoreOptions } from "./watch-core.ts";
 
 export const STDERR_TAG = "[stderr]";
@@ -32,7 +33,7 @@ export interface BashWatchOptions {
 	shell?: string;
 	/** Where the two log files go (default: `<agent dir>/pi-monitor`). */
 	logDirectory?: string;
-	/** Log polling interval (default `DEFAULT_POLL_MS`). */
+	/** Log polling interval of the job (default `DEFAULT_POLL_MS`). */
 	pollMs?: number;
 	/** Events batching interval (default `FLUSH_INTERVAL_MS`). */
 	flushMs?: number;
@@ -50,7 +51,7 @@ export interface BashWatchAttachOptions {
 	description: string;
 	/** Watch deadline in ms; 0 = none (persistent). */
 	timeoutMs: number;
-	pollMs?: number;
+	/** Events batching interval (default `FLUSH_INTERVAL_MS`). */
 	flushMs?: number;
 	deliver: WatchCoreOptions["deliver"];
 	onEnded?: WatchCoreOptions["onEnded"];
@@ -79,6 +80,7 @@ export function createBashWatch(options: BashWatchOptions): BashWatch {
 		command: options.command,
 		shell: options.shell,
 		logDirectory: options.logDirectory,
+		pollMs: options.pollMs,
 		escalateMs: options.escalateMs,
 		onError: (message) => {
 			watch?.core.push(`[spawn error] ${message}`);
@@ -90,44 +92,27 @@ export function createBashWatch(options: BashWatchOptions): BashWatch {
 		id: options.id,
 		description: options.description,
 		timeoutMs: options.timeoutMs,
-		pollMs: options.pollMs,
 		flushMs: options.flushMs,
 		deliver: options.deliver,
 		onEnded: options.onEnded,
-		from: job.offsets,
 	});
 	if (job.pgid > 0) job.onExit((exit) => options.onExit?.(exit));
 	return watch;
 }
 
 /**
- * `monitor_attach`: a new watch on a running job. It starts at the current end
- * of the log files — nothing is replayed — and ends with the job's exit notice
- * or at the deadline. `from` is for the starting watch (the pre-spawn offsets).
+ * `monitor_attach`: a new watch on a running job. It starts at the job's
+ * current output — nothing is replayed — and ends with the job's exit notice
+ * or at the deadline.
  */
-export function watchBashJob(options: BashWatchAttachOptions & { from?: LogOffsets }): BashWatch {
+export function watchBashJob(options: BashWatchAttachOptions): BashWatch {
 	const { job } = options;
 	const logs = job.logs;
-	let tailOut: FileTailer | undefined;
-	let tailErr: FileTailer | undefined;
-	const tailers = (): FileTailer[] => (tailOut && tailErr ? [tailOut, tailErr] : []);
-	let unsubscribe: (() => void) | undefined;
+	let unsubscribeExit: (() => void) | undefined;
+	let unsubscribeLines: (() => void) | undefined;
 
-	function pushLine(line: string): void {
-		if (line.trim()) core.push(line);
-	}
-
-	/** Read what is on disk right now (used before a notice that must be complete). */
-	function tailNow(): void {
-		for (const tailer of tailers()) tailer.poll();
-	}
-
-	/** A last line without its newline (the writer is done) becomes an event too. */
-	function flushPartials(): void {
-		const out = tailOut?.flushPartial();
-		if (out !== undefined) pushLine(out);
-		const err = tailErr?.flushPartial();
-		if (err !== undefined) pushLine(`${STDERR_TAG} ${err}`);
+	function pushLine(line: string, stream: JobStream): void {
+		if (line.trim()) core.push(stream === "stderr" ? `${STDERR_TAG} ${line}` : line, markerQuestion(line) !== undefined);
 	}
 
 	const core = new WatchCore({
@@ -139,8 +124,8 @@ export function watchBashJob(options: BashWatchAttachOptions & { from?: LogOffse
 		flushMs: options.flushMs,
 		deliver: options.deliver,
 		onEnded: (watch) => {
-			unsubscribe?.();
-			for (const tailer of tailers()) tailer.stop();
+			unsubscribeExit?.();
+			unsubscribeLines?.();
 			options.onEnded?.(watch);
 		},
 	});
@@ -157,8 +142,8 @@ export function watchBashJob(options: BashWatchAttachOptions & { from?: LogOffse
 		logs,
 		exit(code, signal) {
 			if (core.closed) return;
-			tailNow();
-			flushPartials();
+			job.pollNow(); // what is on disk joins the exit notice
+			for (const [stream, line] of Object.entries(job.flushPartials())) pushLine(line, stream as JobStream); // a last line without its newline (the writer is done)
 			core.finalize(exitReason(code, signal));
 		},
 		end(reason) {
@@ -172,13 +157,10 @@ export function watchBashJob(options: BashWatchAttachOptions & { from?: LogOffse
 
 	// The `close` event is always delivered on a later tick, so the exit of even the
 	// fastest command reaches this subscription.
-	unsubscribe = job.onExit((exit) => watch.exit(exit.code, exit.signal));
-	const from = options.from;
-	tailOut = new FileTailer(logs.stdout, (line) => pushLine(line), from ? { startAt: from.stdout } : {});
-	tailErr = new FileTailer(logs.stderr, (line) => pushLine(`${STDERR_TAG} ${line}`), from ? { startAt: from.stderr } : {});
-	for (const tailer of tailers()) tailer.start(options.pollMs ?? DEFAULT_POLL_MS);
+	unsubscribeExit = job.onExit((exit) => watch.exit(exit.code, exit.signal));
+	unsubscribeLines = job.onLine(pushLine);
 	core.armDeadline(options.timeoutMs, () => {
-		tailNow(); // what is on disk joins the deadline notice; the job goes on writing
+		job.pollNow(); // what is on disk joins the deadline notice; the job goes on writing
 		core.finalize("deadline");
 	});
 	return watch;

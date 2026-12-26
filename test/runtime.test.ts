@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 
 import { groupAlive } from "../src/job.ts";
-import { renderNotice } from "../src/notice.ts";
+import { BLOCKED_INSTRUCTION, renderNotice } from "../src/notice.ts";
 import { logPaths } from "../src/paths.ts";
 import { MonitorRuntime, type MonitorRuntimeOptions } from "../src/runtime.ts";
 import type { Notice } from "../src/watch-core.ts";
@@ -32,11 +32,12 @@ after(() => {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function waitFor<T>(probe: () => T | undefined, what: string, timeoutMs = 10_000): Promise<T> {
+/** Polls `probe` every 20 ms until it yields something other than `undefined`/`false` — both mean "not yet", so a boolean probe (`length === 2`) waits as intended. */
+async function waitFor<T>(probe: () => T | undefined | false, what: string, timeoutMs = 10_000): Promise<T> {
 	const deadline = Date.now() + timeoutMs;
 	for (;;) {
 		const value = probe();
-		if (value !== undefined) return value;
+		if (value !== undefined && value !== false) return value;
 		if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
 		await sleep(20);
 	}
@@ -51,6 +52,8 @@ interface Harness {
 	notices: Recorded[];
 	dir: string;
 	finals(): Recorded[];
+	/** The blocked notices, in order. */
+	blocked(): Recorded[];
 	/** What `monitor` does, recording the job's pgid for teardown. */
 	start(command: string, params?: { description?: string; timeout_ms?: number; persistent?: boolean }): ReturnType<MonitorRuntime["start"]>;
 }
@@ -60,7 +63,7 @@ function harness(overrides: Partial<MonitorRuntimeOptions> = {}): Harness {
 	dirs.push(dir);
 	const notices: Recorded[] = [];
 	const rt = new MonitorRuntime({
-		deliver: (notice) => notices.push({ ...notice, text: renderNotice(notice.watch, notice.lines, notice.isFinal, notice.reason) }),
+		deliver: (notice) => notices.push({ ...notice, text: renderNotice(notice.watch, notice.lines, notice.isFinal, notice.reason, { question: notice.question }) }),
 		logDirectory: dir,
 		pollMs: 25,
 		flushMs: 80,
@@ -71,6 +74,7 @@ function harness(overrides: Partial<MonitorRuntimeOptions> = {}): Harness {
 		notices,
 		dir,
 		finals: () => notices.filter((n) => n.isFinal),
+		blocked: () => notices.filter((n) => n.reason === "blocked"),
 		start: (command, params = {}) => {
 			const result = rt.start({ command, description: params.description ?? "desc", timeout_ms: params.timeout_ms, persistent: params.persistent });
 			const pgid = rt.jobs.get(result.details.taskId)?.pgid ?? 0;
@@ -233,6 +237,7 @@ test("monitor_attach: an unknown id is an error text; the job's last policy is r
 	assert.equal(restored.details.policyRestored, true);
 	assert.match(restored.text, /Watch ends in 1s unless the job exits first/);
 	await waitFor(() => h.finals().length === 2, "the second deadline (restored policy)", 3_000);
+	assert.equal(h.finals()[1].reason, "deadline", "the second deadline notice arrives under the restored policy");
 	assert.equal(h.rt.jobs.get("mon-1")!.state, "running");
 	h.rt.stop({ taskId: "all" });
 });
@@ -300,4 +305,180 @@ test("spawn failure at the runtime level (log directory under a regular file →
 	await sleep(200);
 	assert.deepEqual(h.finals(), [error], "no other notice: nothing was started, so nothing exited, got a watch or was stopped");
 	assert.equal(h.rt.watches.size, 0);
+});
+
+const MARKER = "::monitor-blocked:: Deploy to prod? [y/n]";
+const logsOf = (h: Harness) => logPaths(h.dir, "mon-1");
+
+test("AC (a) blocked: a job prints ::monitor-blocked:: <question> → exactly one blocked notice with the question and the instruction, and the job keeps running", { timeout: 20_000 }, async () => {
+	const h = harness();
+	h.start(`echo "${MARKER}"; sleep 30`, { persistent: true });
+	const notice = await waitFor(() => h.blocked()[0], "the blocked notice");
+	await sleep(300);
+	assert.equal(h.blocked().length, 1, "exactly one blocked notice");
+	assert.equal(h.notices.filter((n) => n.isFinal).length, 0, "not a final notice");
+	assert.equal(notice.question, "Deploy to prod? [y/n]");
+	assert.equal(notice.isFinal, false);
+	assert.deepEqual(notice.lines, [MARKER], "the marker line is the notice's line");
+	assert.equal(
+		notice.text,
+		["[Monitor mon-1 — desc] Blocked: Deploy to prod? [y/n]", BLOCKED_INSTRUCTION, `Full output: ${logsOf(h).stdout} (stderr: ${logsOf(h).stderr})`, MARKER].join("\n"),
+	);
+	const pgid = h.rt.jobs.get("mon-1")!.pgid;
+	assert.equal(groupAlive(pgid), true, "the job keeps running");
+	assert.equal(h.rt.jobs.get("mon-1")!.state, "running");
+	assert.equal(h.rt.watches.size, 1, "the watch stays attached");
+	assert.equal(h.rt.list().text, "- mon-1 [bash] desc — running 0s, blocked: Deploy to prod? [y/n], watch attached");
+	assert.equal(h.rt.list().details.jobs[0].blocked, true);
+	assert.equal(h.rt.list().details.jobs[0].question, "Deploy to prod? [y/n]");
+
+	h.rt.stop({ taskId: "all" });
+	await waitGroupGone(pgid, 2_000);
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — killed after \d+s, watch ended\(stopped\)$/, "a killed job is no longer blocked");
+	assert.equal(h.blocked().length, 1);
+});
+
+test("AC (b) blocked: output after the marker lowers the flag; a later marker raises it again with a new notice (once per silent period)", { timeout: 20_000 }, async () => {
+	const h = harness();
+	h.start('echo "::monitor-blocked:: First?"; sleep 0.5; echo working; sleep 0.5; echo "::monitor-blocked:: Second?"; sleep 30', { persistent: true });
+	const first = await waitFor(() => h.blocked()[0], "the first blocked notice");
+	assert.equal(first.question, "First?");
+	assert.match(h.rt.list().text, /, blocked: First\?, watch attached$/);
+
+	await waitFor(() => (/, watch attached$/.test(h.rt.list().text) ? true : undefined), "the flag to go down with the new output", 3_000);
+	assert.equal(h.blocked().length, 1, "output alone sends nothing");
+
+	const second = await waitFor(() => h.blocked()[1], "the second blocked notice");
+	assert.equal(second.question, "Second?", "a new notice with the new question");
+	await sleep(300);
+	assert.equal(h.blocked().length, 2, "one notice per silent period");
+	assert.match(h.rt.list().text, /, blocked: Second\?, watch attached$/);
+	const eventLines = h.notices.filter((n) => !n.isFinal && n.reason === undefined).flatMap((n) => n.lines);
+	assert.ok(eventLines.includes("working"), "the lines between the markers are ordinary events");
+	assert.ok(eventLines.filter((line) => line.startsWith("::monitor-blocked::")).length === 2, "the markers are events too");
+	assert.equal(groupAlive(h.rt.jobs.get("mon-1")!.pgid), true);
+	h.rt.stop({ taskId: "all" });
+	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
+});
+
+test("AC (c) blocked: 200 noisy lines, the marker, 200 more in one burst → the blocked notice carries the marker line and the question; the marker survives the events cap", { timeout: 20_000 }, async () => {
+	// The events batch is held (10 s) so the whole burst (401 lines) is pending when the 1.2 s deadline drains it:
+	// 201 overflows with the marker already in the buffer, i.e. through the real cap (200).
+	const h = harness({ flushMs: 10_000 });
+	h.start(`for i in $(seq 1 200); do echo "noise $i"; done; echo "${MARKER}"; for i in $(seq 1 200); do echo "after $i"; done; sleep 30`, { timeout_ms: 1_200 });
+	const notice = await waitFor(() => h.blocked()[0], "the blocked notice");
+	assert.equal(notice.question, "Deploy to prod? [y/n]");
+	assert.deepEqual(notice.lines, [MARKER], "the marker line is present");
+	assert.ok(notice.text.endsWith(`\n${MARKER}`), notice.text);
+
+	const deadline = await waitFor(() => h.finals().find((n) => n.reason === "deadline"), "the deadline notice");
+	assert.equal(deadline.lines.length, 200, "the pending buffer is capped at 200");
+	assert.ok(deadline.lines.includes(MARKER), "the marker is in the notice after 200 newer lines");
+	assert.equal(deadline.lines[0], MARKER, "every line older than the marker went first");
+	assert.ok(!deadline.lines.some((line) => line.startsWith("noise ")), "the 200 noisy lines are what the cap dropped");
+	assert.deepEqual(deadline.lines.slice(1, 3), ["after 2", "after 3"], "then the oldest ordinary line once no noise is left");
+	assert.equal(deadline.lines.at(-1), "after 200");
+	assert.ok(deadline.text.includes("… (+185 more, total 401 events, 201 dropped (overflow))"), deadline.text);
+	assert.equal(groupAlive(h.rt.jobs.get("mon-1")!.pgid), true);
+	h.rt.stop({ taskId: "all" });
+	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
+});
+
+test("AC (d) blocked: the marker printed while unwatched → monitor_attach reports the job as blocked with the question, and creates the watch", { timeout: 20_000 }, async () => {
+	const h = harness();
+	h.start('sleep 0.3; echo "::monitor-blocked:: Q1?"; sleep 30', { timeout_ms: 200 }); // the watch ends before the marker
+	const deadline = await waitFor(() => h.finals()[0], "the deadline notice");
+	assert.equal(deadline.reason, "deadline");
+	const noticesBefore = h.notices.length;
+	await waitFor(() => (h.rt.jobs.get("mon-1")!.blocked.blocked ? true : undefined), "the unwatched marker to be detected", 3_000);
+	assert.equal(h.blocked().length, 0, "no blocked notice without a watch");
+	assert.equal(h.rt.list().text, "- mon-1 [bash] desc — running 0s, blocked: Q1?, watch ended(deadline)");
+
+	const result = h.rt.attach({ taskId: "mon-1", persistent: true }); // no deadline: nothing but a replay could deliver a notice
+	assert.equal(result.details.attached, true);
+	assert.equal(result.details.blocked, true);
+	assert.equal(result.details.question, "Q1?");
+	assert.match(result.text, /^Attached to job mon-1 \(desc, running \d+s\): /);
+	assert.ok(
+		result.text.endsWith(
+			" The job is blocked: Q1?. Ask the user in chat; do not kill or re-run the job before the answer; once it arrives, monitor_stop it and re-run it with the answer, or have the user run the step.",
+		),
+		result.text,
+	);
+	assert.equal(h.rt.watches.size, 1, "a normal watch was created");
+	assert.match(h.rt.list().text, /, blocked: Q1\?, watch attached$/);
+	await sleep(300);
+	assert.equal(h.notices.length, noticesBefore, "attaching replays nothing — no blocked notice either");
+	h.rt.stop({ taskId: "all" });
+	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
+});
+
+test("AC (e) blocked: the marker on stderr is detected too; the notice's marker line is tagged [stderr], the log is not", { timeout: 20_000 }, async () => {
+	const h = harness();
+	h.start('echo "::monitor-blocked:: Q2?" >&2; sleep 30', { persistent: true });
+	const notice = await waitFor(() => h.blocked()[0], "the blocked notice");
+	assert.equal(notice.question, "Q2?");
+	assert.deepEqual(notice.lines, ["[stderr] ::monitor-blocked:: Q2?"]);
+	assert.ok(notice.text.endsWith("\n[stderr] ::monitor-blocked:: Q2?"), notice.text);
+	assert.equal(readFileSync(logsOf(h).stderr, "utf8"), "::monitor-blocked:: Q2?\n", "the stderr log itself is untagged");
+	assert.equal(readFileSync(logsOf(h).stdout, "utf8"), "");
+	assert.equal(h.rt.jobs.get("mon-1")!.blocked.blocked, true);
+	h.rt.stop({ taskId: "all" });
+	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
+});
+
+test("blocked: a marker read while the job exits is no blocked notice (the job is gone: its exit notice carries the line); a marker read at the deadline poll is one, then the deadline notice", { timeout: 20_000 }, async () => {
+	const h = harness();
+	h.start(`echo "${MARKER}"; exit 0`, { persistent: true });
+	const exit = await waitFor(() => h.finals().find((n) => /^exited/.test(n.reason ?? "")), "the exit notice");
+	await sleep(200);
+	assert.equal(h.blocked().length, 0, `no blocked notice for a job that is gone: ${JSON.stringify(h.blocked().map((n) => n.text))}`);
+	assert.deepEqual(exit.lines, [MARKER], "the marker is an ordinary last event");
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — exit 0 after \d+s, watch ended\(exit\)$/);
+
+	const h2 = harness({ flushMs: 10_000 });
+	h2.start('sleep 0.3; echo "::monitor-blocked:: Q3?"; sleep 30', { timeout_ms: 500 });
+	const deadline2 = await waitFor(() => h2.finals()[0], "the second job's deadline notice");
+	assert.equal(deadline2.reason, "deadline");
+	assert.deepEqual(h2.blocked().map((n) => n.question), ["Q3?"], "the marker polled at the deadline raised the flag while the watch was still open");
+	assert.match(h2.rt.list().text, /, blocked: Q3\?, watch ended\(deadline\)$/);
+	h2.rt.stop({ taskId: "all" });
+	await waitGroupGone(h2.rt.jobs.get("mon-1")!.pgid, 2_000);
+});
+
+test("blocked: a blank line after the marker is not output — the flag stays up until a real line comes (a blank line is no event, as in the watch)", { timeout: 20_000 }, async () => {
+	const h = harness();
+	h.start(`echo "::monitor-blocked:: Q4?"; echo; echo " "; sleep 1.5; echo working; sleep 30`, { persistent: true });
+	await waitFor(() => h.blocked()[0], "the blocked notice");
+	// The blank lines are read in the marker's own poll; ~1 s of polls follow before `working` (1.5 s in). Every one must see the flag up.
+	const samples = new Set<boolean>();
+	for (let i = 0; i < 25; i++) {
+		samples.add(h.rt.jobs.get("mon-1")!.blocked.blocked);
+		await sleep(40);
+	}
+	assert.deepEqual([...samples], [true], "a blank line does not lower the flag");
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — running \d+s, blocked: Q4\?, watch attached$/);
+	assert.equal(h.blocked().length, 1);
+	await waitFor(() => (/, watch attached$/.test(h.rt.list().text) ? true : undefined), "the flag to go down with the real line", 3_000);
+	assert.equal(groupAlive(h.rt.jobs.get("mon-1")!.pgid), true);
+	h.rt.stop({ taskId: "all" });
+	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
+});
+
+test("blocked: a marker printed while monitor_stop's SIGTERM is pending (the job ignores it; read before the SIGKILL) is no raise — a job being killed is never blocked", { timeout: 20_000 }, async () => {
+	const h = harness({ escalateMs: 2_000 });
+	h.start(`trap '' TERM; echo ready; sleep 0.5; echo "::monitor-blocked:: Q5?"; sleep 30`, { persistent: true });
+	await waitFor(() => h.notices.find((n) => !n.isFinal && n.reason === undefined && n.lines.includes("ready")), "the ready event");
+	const pgid = h.rt.jobs.get("mon-1")!.pgid;
+	h.rt.stop({ taskId: "mon-1" });
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — killed after \d+s, watch ended\(stopped\)$/);
+	// The job ignores SIGTERM, prints the marker 0.5 s in and is SIGKILLed at 2 s: the line is read while the record says `killed`.
+	await waitFor(() => (readFileSync(logsOf(h).stdout, "utf8").includes("::monitor-blocked:: Q5?") ? true : undefined), "the marker on disk", 3_000);
+	await sleep(200);
+	assert.equal(groupAlive(pgid), true, "the job is still dying, not gone");
+	assert.equal(h.rt.jobs.get("mon-1")!.blocked.blocked, false, "a killed job does not raise its flag again");
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — killed after \d+s, watch ended\(stopped\)$/, "no `blocked:` on a job being killed");
+	assert.equal(h.blocked().length, 0, "no blocked notice");
+	await waitGroupGone(pgid, 6_000);
+	assert.equal(h.rt.jobs.get("mon-1")!.state, "killed");
 });

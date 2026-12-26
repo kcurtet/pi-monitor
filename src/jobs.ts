@@ -3,9 +3,12 @@
  * no timers, no delivery). A **job** is the process `monitor` started; a
  * **watch** is a subscription to its output that ends at its deadline while
  * the job goes on. The runtime records a job's exit here even when nobody is
- * watching, and only `monitor_stop` marks a job `killed`.
+ * watching, and only `monitor_stop` marks a job `killed`. A job's blocked
+ * flag (`./blocked.ts`) lives on its record: it is the job's state, scanned
+ * whether or not a watch is attached, and goes down when the job ends.
  */
 
+import { notBlocked, type BlockedFlag } from "./blocked.ts";
 import type { LogPaths } from "./paths.ts";
 import type { WatchPolicy } from "./policy.ts";
 
@@ -35,6 +38,8 @@ export interface JobRecord {
 	logs: LogPaths;
 	/** The last watch policy used on the job: what `monitor_attach` restores. */
 	policy: WatchPolicy;
+	/** Raised by a `::monitor-blocked::` line, lowered by any later one; never up once the job ended. */
+	blocked: BlockedFlag;
 	watch: WatchStatus;
 }
 
@@ -78,6 +83,7 @@ export class JobRegistry {
 		const job = this.jobs.get(id);
 		if (!job || job.state === "exited") return;
 		job.exit = exit;
+		job.blocked = notBlocked(); // nobody can answer a process that is gone
 		if (job.state === "killed") return;
 		job.state = "exited";
 		job.endedAt = at;
@@ -89,6 +95,7 @@ export class JobRegistry {
 		if (!job || job.state !== "running") return;
 		job.state = "killed";
 		job.endedAt = at;
+		job.blocked = notBlocked();
 	}
 
 	setPolicy(id: string, policy: WatchPolicy): void {
