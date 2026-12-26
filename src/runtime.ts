@@ -18,7 +18,6 @@ import type { LogPaths } from "./paths.ts";
 import { isEventLine, resolveWatchPolicy, type PolicyDefaults, type WatchPolicy, type WatchPolicyParams } from "./policy.ts";
 import { formatJobState, formatJobMonitorsLine, formatJobTail, formatMonitorList, formatWsLine, monitorListDetails, WatchRegistry } from "./registry.ts";
 import { formatAttachResult, formatStarted, formatStopped } from "./results.ts";
-import { clearStall, raiseStall } from "./stall.ts";
 import { readLastLines } from "./tail.ts";
 import { createTaskIdAssigner } from "./task-id.ts";
 import { WatchCore, type WatchCoreOptions } from "./watch-core.ts";
@@ -135,7 +134,7 @@ export class MonitorRuntime {
 			return { text: formatJobEnded(job, tails, this.now), details: { taskId, attached: false, blocked: false, stalled: false, state: job.state, exit: job.exit ?? null } };
 		}
 		if (this.watches.get(taskId)) {
-			return { text: `${taskId} (${job.description}) already has an active watch — one watch per job. Its notices keep arriving; monitor_stop it first if you want a watch with another policy.`, details: { taskId, attached: false, blocked: job.blocked.blocked, stalled: job.stalled } };
+			return { text: `${taskId} (${job.description}) already has an active watch — one watch per job. Its notices keep arriving; monitor_stop it first if you want a watch with another policy.`, details: { taskId, attached: false, blocked: job.blocked.blocked, stalled: this.isStalled(job) } };
 		}
 		const restore = !hasPolicyParams(params);
 		const policy = restore ? job.policy : resolveWatchPolicy(params, this.policy); // an invalid notifyOn throws here, before the watch exists
@@ -156,8 +155,8 @@ export class MonitorRuntime {
 		this.jobs.watchAttached(taskId);
 		const blocked = job.blocked.blocked ? job.blocked.question : undefined;
 		return {
-			text: formatAttachResult({ id: taskId, description: job.description, policy, runningMs: this.now - job.startedAt, blocked, stalled: job.stalled }),
-			details: { taskId, attached: true, blocked: blocked !== undefined, stalled: job.stalled, ...(blocked !== undefined ? { question: blocked } : {}), policyRestored: restore, timeoutMs: policy.timeoutMs, persistent: policy.persistent, untilExit: policy.untilExit, stallMs: policy.stallMs, ...(policy.notifyOn ? { notifyOn: policy.notifyOn.source } : {}) },
+			text: formatAttachResult({ id: taskId, description: job.description, policy, runningMs: this.now - job.startedAt, blocked }),
+			details: { taskId, attached: true, blocked: blocked !== undefined, stalled: this.isStalled(job), ...(blocked !== undefined ? { question: blocked } : {}), policyRestored: restore, timeoutMs: policy.timeoutMs, persistent: policy.persistent, untilExit: policy.untilExit, stallMs: policy.stallMs, ...(policy.notifyOn ? { notifyOn: policy.notifyOn.source } : {}) },
 		};
 	}
 
@@ -195,14 +194,14 @@ export class MonitorRuntime {
 	list(): OpResult<ReturnType<typeof monitorListDetails>> {
 		const { jobs, ws } = this.overview();
 		const now = this.now;
-		return { text: formatMonitorList(jobs, ws, now), details: monitorListDetails(jobs, ws, now) };
+		return { text: formatMonitorList(jobs, ws, now, this.isStalled), details: monitorListDetails(jobs, ws, now, this.isStalled) };
 	}
 
 	/** One line per entry, in list order (what `/monitors` shows): jobs with their events and log paths, then the ws watches. */
 	lines(): string[] {
 		const { jobs, ws } = this.overview();
 		const now = this.now;
-		return [...jobs.map((job) => formatJobMonitorsLine(job, this.eventsDelivered(job.id), now)), ...ws.map((w) => formatWsLine(w, now))];
+		return [...jobs.map((job) => formatJobMonitorsLine(job, this.eventsDelivered(job.id), now, this.isStalled(job))), ...ws.map((w) => formatWsLine(w, now))];
 	}
 
 	/** `/monitors <id>`: the job's last log lines; an unknown id and a ws watch are answers, not throws. */
@@ -223,10 +222,17 @@ export class MonitorRuntime {
 		return (this.delivered.get(taskId) ?? 0) + (watch?.bash ? watch.core.events.eventCount : 0);
 	}
 
-	/** What the footer shows (`./footer.ts`): the jobs of this runtime with their two job-level flags. */
+	/** What the footer shows (`./footer.ts`): the jobs of this runtime with the job-level blocked flag and the watch-level stalled one. */
 	footerJobs(): FooterJob[] {
-		return this.jobs.list().map((job) => ({ id: job.id, description: job.description, startedAt: job.startedAt, endedAt: job.endedAt, state: job.state, exit: job.exit, blocked: job.blocked.blocked, stalled: job.stalled }));
+		return this.jobs.list().map((job) => ({ id: job.id, description: job.description, startedAt: job.startedAt, endedAt: job.endedAt, state: job.state, exit: job.exit, blocked: job.blocked.blocked, stalled: this.isStalled(job) }));
 	}
+
+	/**
+	 * The stalled flag is the active watch's (a policy, `stallMs` — `./stall-timer.ts`):
+	 * up while that watch has seen `stallMs` of silence, down with the next
+	 * line, gone when the watch ends. A running job with no watch is never stalled.
+	 */
+	private readonly isStalled = (job: JobRecord): boolean => job.state === "running" && (this.watches.get(job.id)?.bash?.stalled ?? false);
 
 	/** Session shutdown: every watch ends without a notice and every running job is killed. */
 	shutdown(): void {
@@ -279,7 +285,6 @@ export class MonitorRuntime {
 				logs: watch.logs,
 				policy,
 				blocked: notBlocked(),
-				stalled: false,
 				watch: { status: "attached" },
 			});
 			// The blocked flag is the job's: every line of the job reaches it, watch or not.
@@ -321,8 +326,9 @@ export class MonitorRuntime {
 
 	/**
 	 * One line of a running job, from either log, watched or not: it feeds the
-	 * job's blocked flag (`./blocked.ts`) and ends a stall (`./stall.ts`); a
-	 * raise becomes a `blocked` notice only through an attached watch. A line read while the job is exiting
+	 * job's blocked flag (`./blocked.ts`); a raise becomes a `blocked` notice
+	 * only through an attached watch. (A stall is the watch's own business:
+	 * its timer sees the same line through its subscription.) A line read while the job is exiting
 	 * (its last poll) or being killed (between monitor_stop and its close, the
 	 * SIGTERM→SIGKILL window) is no raise: the exit notice carries it, and
 	 * nobody can answer a process that is going. A blank line is no output at
@@ -333,22 +339,20 @@ export class MonitorRuntime {
 		if (!handle.running) return;
 		const job = this.jobs.get(id);
 		if (!job || job.state !== "running") return;
-		clearStall(job); // output resumed: the flag goes down, whatever raised it
 		const question = feedLine(job.blocked, line);
 		if (question === undefined) return;
 		this.watches.get(id)?.core.blocked(question, stream === "stderr" ? `${STDERR_TAG} ${line}` : line);
 	}
 
 	/**
-	 * The attached watch's stall timer fired (`stallMs` without a line): the
-	 * job's flag goes up — once per silent period, so a re-attach during the
-	 * same silence adds no notice — and the watch that detected it sends the
-	 * `stalled` notice. Only a running job stalls; the job is never touched.
+	 * A watch's stall timer fired (`stallMs` without a line; its flag is up
+	 * by itself, once per silence): only a running job stalls, and the watch
+	 * that detected it sends the `stalled` notice — always, whatever
+	 * `untilExit` / `notifyOn` say. The job is never touched.
 	 */
 	private onJobStall(id: string, silentMs: number): void {
 		const job = this.jobs.get(id);
 		if (!job || job.state !== "running") return;
-		if (!raiseStall(job)) return;
 		this.watches.get(id)?.core.stalled(silentMs);
 	}
 

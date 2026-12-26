@@ -5,12 +5,12 @@
  * the job goes on. The runtime records a job's exit here even when nobody is
  * watching, and only `monitor_stop` marks a job `killed`. A job's blocked
  * flag (`./blocked.ts`) lives on its record: it is the job's state, scanned
- * whether or not a watch is attached, and goes down when the job ends.
+ * whether or not a watch is attached, and goes down when the job ends. The
+ * stalled flag is **not** here: it is a watch's (a policy, `./stall-timer.ts`).
  */
 
 import { notBlocked, type BlockedFlag } from "./blocked.ts";
 import type { LogPaths } from "./paths.ts";
-import { clearStall } from "./stall.ts";
 import type { WatchPolicy } from "./policy.ts";
 
 export type JobState = "running" | "exited" | "killed";
@@ -41,13 +41,8 @@ export interface JobRecord {
 	policy: WatchPolicy;
 	/** Raised by a `::monitor-blocked::` line, lowered by any later one; never up once the job ended. */
 	blocked: BlockedFlag;
-	/** Raised by a watch with `stallMs` after that much silence (`./stall.ts`), lowered by any later line; never up once the job ended. */
-	stalled: boolean;
 	watch: WatchStatus;
 }
-
-/** Raises the job's stalled flag; see `./stall.ts`. */
-export { raiseStall } from "./stall.ts";
 
 /** The reason a watch ended, as the job record keeps it (`exited …` notices → `exit`). */
 export function watchEndReason(reason: string): string {
@@ -90,7 +85,6 @@ export class JobRegistry {
 		if (!job || job.state === "exited") return;
 		job.exit = exit;
 		job.blocked = notBlocked(); // nobody can answer a process that is gone
-		clearStall(job); // and a process that is gone is not silent, it is over
 		if (job.state === "killed") return;
 		job.state = "exited";
 		job.endedAt = at;
@@ -103,7 +97,6 @@ export class JobRegistry {
 		job.state = "killed";
 		job.endedAt = at;
 		job.blocked = notBlocked();
-		clearStall(job);
 	}
 
 	setPolicy(id: string, policy: WatchPolicy): void {

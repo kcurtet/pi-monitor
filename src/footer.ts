@@ -25,7 +25,7 @@ export interface FooterJob {
 	exit: JobExit | undefined;
 	/** The job-level flag (`./blocked.ts`). */
 	blocked: boolean;
-	/** The job's stalled flag (`./stall.ts`): raised by a watch with `stallMs` after that much silence, cleared by the next output line. */
+	/** The **watch's** stalled flag (policy `stallMs`, `./stall-timer.ts`): up after that much silence, down with the next output line, gone when the watch ends. */
 	stalled: boolean;
 }
 

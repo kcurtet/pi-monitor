@@ -19,7 +19,9 @@
  * With `untilExit` the core sends no events notices: the lines wait for the
  * final one (`./watch-core.ts`). With `stallMs` the watch measures the job's
  * silence (`./stall-timer.ts`) — every output line resets it, matching or
- * not — and reports a stall to the runtime (`onStall`), which decides.
+ * not — and reports a stall to the runtime (`onStall`), which decides. The
+ * `stalled` flag is this watch's (`stalled`), not the job's: it goes with
+ * the watch.
  */
 
 import { startBashJob, type BashJob, type JobStream } from "./bash-job.ts";
@@ -50,7 +52,7 @@ export interface BashWatchOptions {
 	maxWaitMs?: number;
 	/** The quiet part of the watch policy (`notifyOn`, `untilExit`, `stallMs`); absent = every line is an event, no stall detection. */
 	quiet?: QuietPolicy;
-	/** `stallMs` of silence from the job: the runtime decides (the job's flag, the notice). */
+	/** `stallMs` of silence from the job: the runtime decides (the notice; the flag is the watch's). */
 	onStall?: (silentMs: number) => void;
 	/** SIGKILL follows SIGTERM after this long (default `KILL_ESCALATE_MS`). */
 	escalateMs?: number;
@@ -72,7 +74,7 @@ export interface BashWatchAttachOptions {
 	maxWaitMs?: number;
 	/** The quiet part of the watch policy (`notifyOn`, `untilExit`, `stallMs`); absent = every line is an event, no stall detection. */
 	quiet?: QuietPolicy;
-	/** `stallMs` of silence from the job: the runtime decides (the job's flag, the notice). */
+	/** `stallMs` of silence from the job: the runtime decides (the notice; the flag is the watch's). */
 	onStall?: (silentMs: number) => void;
 	deliver: WatchCoreOptions["deliver"];
 	onEnded?: WatchCoreOptions["onEnded"];
@@ -85,6 +87,8 @@ export interface BashWatch {
 	readonly pid: number;
 	readonly pgid: number;
 	readonly logs: LogPaths;
+	/** The watch's `stalled` flag (policy `stallMs`): up after `stallMs` of silence, down with the next output line, down for good once the watch ended. */
+	readonly stalled: boolean;
 	/** The job exited: deliver what is on disk, then the one exit notice. */
 	exit(code: number | null, signal: string | null): void;
 	/** End the watch without any notice (monitor_stop); the reason is kept for `onEnded`. */
@@ -172,6 +176,9 @@ export function watchBashJob(options: BashWatchAttachOptions): BashWatch {
 			return job.pgid;
 		},
 		logs,
+		get stalled() {
+			return stall?.stalled ?? false;
+		},
 		exit(code, signal) {
 			if (core.closed) return;
 			job.pollNow(); // what is on disk joins the exit notice

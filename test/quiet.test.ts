@@ -251,6 +251,8 @@ test("AC (c) quiet: a real job printing a line every 100 ms with a 2 s debounce 
 });
 
 const jobState = (h: Harness, id = "mon-1") => h.rt.jobs.get(id)!;
+/** The stalled flag as the runtime exposes it: the watch's (a policy), read through the footer source — the same the list and /monitors derive from. */
+const stalledFlag = (h: Harness, id = "mon-1") => h.rt.footerJobs().find((job) => job.id === id)?.stalled ?? false;
 
 test("AC (e) quiet: stallMs 1200 — a job silent for 1.2 s → one stalled notice, ⚠ in the footer, monitor_list says stalled, the job alive; output clears the flag; a later silence raises it again with a new notice", { timeout: 20_000 }, async () => {
 	const h = harness({ flushMs: 150 });
@@ -267,25 +269,25 @@ test("AC (e) quiet: stallMs 1200 — a job silent for 1.2 s → one stalled noti
 	const pgid = jobState(h).pgid;
 	assert.equal(groupAlive(pgid), true, "a stall never kills the job");
 	assert.equal(jobState(h).state, "running");
-	assert.equal(jobState(h).stalled, true, "the flag is on the job record");
+	assert.equal(stalledFlag(h), true, "the flag is on the job record");
 	assert.equal(h.rt.footerJobs()[0].stalled, true);
 	assert.match(formatFooter(h.rt.footerJobs(), Date.now())!.text, /⚠ mon-1 build \d+s/);
 	assert.match(h.rt.list().text, /^- mon-1 \[bash\] build — running \d+s, stalled, watch attached$/);
 	assert.equal(h.rt.list().details.jobs[0].stalled, true);
-	await waitFor(() => (h.rt.watches.get("mon-1")!.core.startedAt > 0 && jobState(h).stalled ? true : undefined), "the flag", 100).catch(() => {});
+	await waitFor(() => (h.rt.watches.get("mon-1")!.core.startedAt > 0 && stalledFlag(h) ? true : undefined), "the flag", 100).catch(() => {});
 	await sleep(600);
 	assert.equal(h.stalled().length, 1, "one notice per silent period: nothing more while the silence lasts");
 	assert.equal(groupAlive(pgid), true);
 
 	// Output resumes at 3 s: the flag goes down with the line, the footer and the list follow.
-	await waitFor(() => (jobState(h).stalled ? undefined : true), "the flag to clear with the new output", 4_000);
+	await waitFor(() => (stalledFlag(h) ? undefined : true), "the flag to clear with the new output", 4_000);
 	assert.doesNotMatch(formatFooter(h.rt.footerJobs(), Date.now())!.text, /⚠/);
 	assert.match(h.rt.list().text, /^- mon-1 \[bash\] build — running \d+s, watch attached$/);
 	assert.equal(groupAlive(pgid), true);
 	// The job is silent again after `resumed`: a new silent period raises the flag again, with a new notice.
 	const second = await waitFor(() => h.stalled()[1], "a second stalled notice for the new silence", 4_000);
 	assert.equal(second.isFinal, false);
-	await waitFor(() => (jobState(h).stalled ? true : undefined), "the flag up again");
+	await waitFor(() => (stalledFlag(h) ? true : undefined), "the flag up again");
 	await sleep(400);
 	assert.equal(h.stalled().length, 2);
 	await h.stopAll();
@@ -296,7 +298,7 @@ test("AC (f) quiet: no stallMs → a silent job raises nothing: no notice, no fl
 	h.start("sleep 30", { persistent: true });
 	await sleep(1_500);
 	assert.deepEqual(h.notices, []);
-	assert.equal(jobState(h).stalled, false);
+	assert.equal(stalledFlag(h), false);
 	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — running \d+s, watch attached$/);
 	assert.doesNotMatch(formatFooter(h.rt.footerJobs(), Date.now())!.text, /⚠/);
 	await h.stopAll();
@@ -322,47 +324,61 @@ test("stalled notices go out under untilExit and under notifyOn (always delivere
 	await h2.stopAll();
 });
 
-test("stallMs with a deadline: the stall timer lives with the watch — no stalled notice once the deadline ended it, and the flag never rises unwatched", { timeout: 20_000 }, async () => {
+test("stallMs with a deadline: the flag is the watch's — it goes up while the watch sees the silence and goes down with the watch at the deadline (footer, monitor_list and /monitors agree); no stalled notice afterwards", { timeout: 20_000 }, async () => {
 	const h = harness();
-	h.start("sleep 30", { timeout_ms: 600, stallMs: 1_200 });
+	h.start("sleep 30", { timeout_ms: 2_000, stallMs: 1_200, description: "server" });
+	const first = await waitFor(() => h.stalled()[0], "the stalled notice before the deadline");
+	assert.equal(stalledFlag(h), true, "up while the watch sees the silence");
+	assert.match(formatFooter(h.rt.footerJobs(), Date.now())!.text, /⚠ mon-1 server/);
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] server — running \d+s, stalled, watch attached$/);
+	assert.ok(h.rt.lines()[0].includes(", stalled, watch attached ·"), `/monitors says it too: ${h.rt.lines()[0]}`);
 	const deadline = await waitFor(() => h.finals()[0], "the deadline notice");
 	assert.equal(deadline.reason, "deadline");
-	await sleep(1_500);
-	assert.deepEqual(h.notices, [deadline], "no stalled notice after the deadline: nobody is watching");
-	assert.equal(jobState(h).stalled, false);
+	assert.equal(stalledFlag(h), false, "the flag went with the watch: nothing job-level remains");
+	assert.doesNotMatch(formatFooter(h.rt.footerJobs(), Date.now())!.text, /⚠/);
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] server — running \d+s, watch ended\(deadline\)$/, "no `stalled, watch ended(deadline)`");
+	assert.ok(h.rt.lines()[0].includes(", watch ended(deadline) ·") && !h.rt.lines()[0].includes("stalled"), h.rt.lines()[0]);
+	await sleep(1_500); // longer than stallMs
+	assert.deepEqual(h.stalled(), [first], "no stalled notice once the deadline ended the watch: nobody is watching");
+	assert.equal("stalled" in jobState(h), false, "nothing job-level: the record carries no stalled flag");
 	await h.stopAll();
 });
 
-test("monitor_attach on a stalled job (the flag outlived its watch): the result says so, the restored policy re-arms stallMs, and the same silence is not reported twice — the next output clears the flag and a new silence raises it again", { timeout: 20_000 }, async () => {
+test("monitor_attach on a silent job starts a fresh stall window: not stalled at the attach, no notice for the silence before it, a stalled notice stallMs after the attach (measured from it) if the job stays silent; output clears, the next silence raises again", { timeout: 20_000 }, async () => {
 	const h = harness();
 	h.start("sleep 30", { timeout_ms: 2_000, stallMs: 1_200, description: "server" });
-	await waitFor(() => h.stalled()[0], "the stalled notice");
-	const deadline = await waitFor(() => h.finals()[0], "the deadline notice");
-	assert.equal(jobState(h).stalled, true, "the flag is the job's: the watch ended, the silence goes on");
-	assert.match(h.rt.list().text, /^- mon-1 \[bash\] server — running \d+s, stalled, watch ended\(deadline\)$/);
+	await waitFor(() => h.stalled()[0], "the stalled notice of the first watch");
+	await waitFor(() => h.finals()[0], "the deadline notice");
+	assert.equal(stalledFlag(h), false);
 
-	const attached = h.rt.attach({ taskId: "mon-1" }); // no policy parameter: the last policy (2 s deadline, stallMs 1200) is restored
-	assert.equal(attached.details.attached, true);
-	assert.equal(attached.details.stalled, true);
-	assert.equal(attached.details.stallMs, 1_200, "the restored policy keeps stallMs");
-	assert.ok(attached.text.endsWith(" The job is stalled (no output for longer than its stallMs); it was not killed and clears when it prints again."), attached.text);
-	const before = h.notices.length;
-	await sleep(1_500); // longer than stallMs: the same silence is not a new silent period
-	assert.equal(h.stalled().length, 1, "no second stalled notice for the silence that was already reported");
-	assert.equal(jobState(h).stalled, true);
+	const restored = h.rt.attach({ taskId: "mon-1" }); // no policy parameter: the last policy (2 s deadline, stallMs 1200) is restored
+	assert.equal(restored.details.attached, true);
+	assert.equal(restored.details.stalled, false, "a fresh window: the job is not stalled at the attach");
+	assert.equal(restored.details.stallMs, 1_200, "the restored policy keeps stallMs");
+	assert.doesNotMatch(restored.text, /The job is stalled/, restored.text);
+	const second = await waitFor(() => h.stalled()[1], "the stalled notice stallMs after the attach", 3_000);
+	assert.ok(second.silentMs! >= 1_150 && second.silentMs! < 1_900, `measured from the attach, not from the job's whole silence: ${second.silentMs}`);
+	assert.equal(stalledFlag(h), true);
 	await waitFor(() => h.finals().length === 2, "the restored policy's deadline", 3_000); // 2 s after the attach
-	assert.equal(jobState(h).stalled, true, "the flag is the job's: it outlives this watch too");
+	assert.equal(stalledFlag(h), false, "and down again with that watch");
 
-	const { appendFileSync } = await import("node:fs");
 	h.rt.attach({ taskId: "mon-1", persistent: true, stallMs: 1_200 });
+	assert.equal(stalledFlag(h), false);
+	const third = await waitFor(() => h.stalled()[2], "a stalled notice again", 3_000);
+	assert.equal(stalledFlag(h), true);
+	const { appendFileSync } = await import("node:fs");
 	appendFileSync(logPaths(h.dir, "mon-1").stdout, "heartbeat\n"); // output: the flag goes down…
-	await waitFor(() => (jobState(h).stalled ? undefined : true), "the flag to clear");
+	await waitFor(() => (stalledFlag(h) ? undefined : true), "the flag to clear");
 	assert.match(h.rt.list().text, /^- mon-1 \[bash\] server — running \d+s, watch attached$/);
+	assert.doesNotMatch(formatFooter(h.rt.footerJobs(), Date.now())!.text, /⚠/);
 	await waitFor(() => h.notices.find((n) => !n.isFinal && n.reason === undefined && n.lines.includes("heartbeat")), "the line as an event");
-	const second = await waitFor(() => h.stalled()[1], "a new stalled notice for the new silence", 4_000); // …and the new silence raises it again
-	assert.ok(second.silentMs! >= 1_150);
-	await waitFor(() => (jobState(h).stalled ? true : undefined), "the flag up again");
+	await waitFor(() => h.stalled()[3], "a new stalled notice for the new silence after the output", 4_000); // …and the new silence raises it again
+	assert.equal(stalledFlag(h), true);
+	await sleep(400);
+	assert.equal(h.stalled().length, 4, "one notice per silence, per watch");
 	await h.stopAll();
+	assert.equal(stalledFlag(h), false, "gone with the watch the stop ended");
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] server — killed after \d+s, watch ended\(stopped\)$/);
 });
 
 test("a stalled job that exits or is stopped is never listed as stalled; a blank line is not output (it does not end the silence)", { timeout: 20_000 }, async () => {
@@ -371,15 +387,15 @@ test("a stalled job that exits or is stopped is never listed as stalled; a blank
 	await waitFor(() => h.stalled()[0], "the stalled notice despite the blank lines");
 	const exit = await waitFor(() => h.finals()[0], "the exit notice");
 	assert.equal(exit.reason, "exited cleanly");
-	assert.equal(jobState(h).stalled, false, "an ended job is never stalled");
+	assert.equal(stalledFlag(h), false, "an ended job is never stalled");
 	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — exit 0 after \d+s, watch ended\(exit\)$/);
 	await waitGone(h);
 
 	const h2 = harness({ flushMs: 150 });
 	h2.start("sleep 30", { stallMs: 1_200, persistent: true });
 	await waitFor(() => h2.stalled()[0], "the stalled notice");
-	assert.equal(jobState(h2).stalled, true);
+	assert.equal(stalledFlag(h2), true);
 	await h2.stopAll();
-	assert.equal(jobState(h2).stalled, false, "a killed job is never stalled");
+	assert.equal(stalledFlag(h2), false, "a killed job is never stalled");
 	assert.match(h2.rt.list().text, /^- mon-1 \[bash\] desc — killed after \d+s, watch ended\(stopped\)$/);
 });

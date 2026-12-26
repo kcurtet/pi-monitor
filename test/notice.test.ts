@@ -197,10 +197,7 @@ test("tool result text: monitor started (id, logs, expiry), attached (policy, no
 		"AC (d) text: attaching to a blocked job says so with the question and the short instruction, after the normal attach text",
 	);
 
-	const stalled = formatAttachResult({ id: "mon-1", description: "d", policy: { timeoutMs: 60_000, persistent: false, notifyOn: undefined, untilExit: false, stallMs: 5_000 }, runningMs: 12_000, stalled: true });
-	assert.ok(stalled.startsWith(attached + " If the job prints nothing for 5s you get a stalled notice (the job is never killed for it)."), stalled);
-	assert.ok(stalled.endsWith(" The job is stalled (no output for longer than its stallMs); it was not killed and clears when it prints again."), "AC (e) text: attaching to a stalled job says so, after the quiet-policy sentence");
-	assert.equal(formatAttachResult({ id: "mon-1", description: "d", policy: { timeoutMs: 60_000, persistent: false, notifyOn: undefined, untilExit: false, stallMs: 0 }, runningMs: 12_000 }), attached, "no stallMs, not stalled: the text is unchanged (no quiet sentence at all)");
+	assert.doesNotMatch(attached, /The job is stalled/, "attaching never inherits a stalled state: the flag is the new watch's and starts down (spec R6)");
 	const startedQuiet = formatStarted({ id: "mon-3", description: "d", kind: "command", policy: { timeoutMs: 60_000, persistent: false, notifyOn: /^ERROR/, untilExit: true, stallMs: 5_000 }, logs: undefined });
 	assert.ok(startedQuiet.includes("not on each event (untilExit)") && startedQuiet.includes("Only lines matching /^ERROR/ become events (everything still goes to the log files).") && startedQuiet.includes("If the job prints nothing for 5s you get a stalled notice (the job is never killed for it)."), startedQuiet);
 	assert.equal(formatStarted({ id: "mon-4", description: "d", kind: "websocket", policy: { timeoutMs: 60_000, persistent: false, notifyOn: /^ERROR/, untilExit: false, stallMs: 0 }, logs: undefined }).includes("stalled notice"), false, "stallMs 0 says nothing");

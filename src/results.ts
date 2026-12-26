@@ -47,7 +47,7 @@ export const MONITOR_GUIDELINES = [
 export const MONITOR_ATTACH_DESCRIPTION =
 	"Watch again a job started with monitor in this session (same taskId): its new output from now on is delivered as events (nothing is replayed — the log files hold the earlier output), one notice when it exits, and the watch ends at its deadline like a fresh one. " +
 	"It takes the same policy parameters as monitor — timeout_ms, persistent, notifyOn, untilExit, stallMs; with none of them it restores the job's last watch policy, and with any of them the others take their defaults. " +
-	"A job that is blocked (it printed `::monitor-blocked:: <question>` and is waiting for a person) or stalled (silent for longer than its stallMs) is reported as such in the result. " +
+	"A job that is blocked (it printed `::monitor-blocked:: <question>` and is waiting for a person) is reported as such in the result, with its question. " +
 	"A job that already ended is answered with its exit info and the last lines of its logs, and no watch is created; a job with an active watch cannot get a second one.";
 
 /** `…watch ends in 60s unless the job exits first — the job itself keeps running` / `…persistent — …`. */
@@ -78,13 +78,12 @@ function cap(text: string): string {
 }
 
 /** `monitor_attach` on a running job; `blocked` (the marker's question) adds that the job is blocked, with the instruction in short. */
-export function formatAttachResult(view: { id: string; description: string; policy: WatchPolicy; runningMs: number; blocked?: string; stalled?: boolean }): string {
+export function formatAttachResult(view: { id: string; description: string; policy: WatchPolicy; runningMs: number; blocked?: string }): string {
 	const blocked = view.blocked === undefined ? "" : ` The job is blocked: ${questionText(view.blocked)}. ${BLOCKED_SHORT}`;
-	const stalled = view.stalled ? " The job is stalled (no output for longer than its stallMs); it was not killed and clears when it prints again." : "";
 	const events = view.policy.untilExit
 		? "its new output is not delivered as events (untilExit): you get the notice when it exits, at the deadline, and if it blocks or stalls"
 		: "its new output from now on is delivered as events (nothing is replayed — read the log files for earlier output), then one notice when it exits";
-	return `Attached to job ${view.id} (${view.description}, running ${seconds(view.runningMs)}s): ${events}. ${cap(formatWatchExpiry(view.policy))}. Keep working — do not poll or sleep.${formatQuietPolicy(view.policy)}${blocked}${stalled}`;
+	return `Attached to job ${view.id} (${view.description}, running ${seconds(view.runningMs)}s): ${events}. ${cap(formatWatchExpiry(view.policy))}. Keep working — do not poll or sleep.${formatQuietPolicy(view.policy)}${blocked}`;
 }
 
 export function formatStopped(view: { id: string; description: string; kind: "job" | "ws" }): string {
