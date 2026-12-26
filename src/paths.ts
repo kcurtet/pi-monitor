@@ -27,3 +27,27 @@ export function logDirectory(env: NodeJS.ProcessEnv = process.env): string {
 export function logPaths(dir: string, id: string): LogPaths {
 	return { stdout: join(dir, `${id}.stdout.log`), stderr: join(dir, `${id}.stderr.log`) };
 }
+
+/**
+ * A directory as the listings write it: `~/dev/b` when it is the home
+ * directory or lies under it (the whole home directory — a sibling that
+ * merely shares its prefix is not), the path as recorded otherwise.
+ */
+export function abbreviateHome(dir: string, home: string = homedir()): string {
+	if (dir === home) return "~";
+	return dir.startsWith(home + "/") ? "~" + dir.slice(home.length) : dir;
+}
+
+/**
+ * The suffix that names a job's directory when it is not the session's:
+ * ` · [~/dev/b]` — `separator` is the caller's (an id list writes
+ * `mon-2 [~/dev/b]`). Nothing when both directories are the same string (the
+ * recorded spellings are compared as they are: no normalisation, so a symlinked
+ * or differently spelled directory is "elsewhere"), when the record carries no
+ * `cwd`, or when no session directory is given (then there is nothing to
+ * compare with, and the lines stay as short as today's).
+ */
+export function cwdSuffix(jobCwd: string | undefined, sessionCwd: string | undefined, separator = " · "): string {
+	if (!jobCwd || !sessionCwd || jobCwd === sessionCwd) return "";
+	return `${separator}[${abbreviateHome(jobCwd)}]`;
+}

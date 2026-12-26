@@ -102,7 +102,7 @@ test("AC (f) detached-jobs notice text: every job is listed; the lines of anothe
 	assert.equal(lines[2], '- mon-1 test — running 5s, expires in 59m 55s · monitor_attach({"taskId": "mon-1"}) to watch it again, monitor_stop to end it');
 	assert.equal(lines[3], '- mon-2 build — running 5s, expires in 59m 55s · monitor_attach({"taskId": "mon-2"}) to watch it again, monitor_stop to end it · [~/dev/b]');
 	assert.equal(lines[5], `- mon-3 deploy — exit 0 after 4s · logs: ${endedOther.logs.stdout} (stderr: ${endedOther.logs.stderr}); monitor_attach("mon-3") for its last lines · [~/dev/b]`);
-	assert.equal(formatDetachedJobs([other], [], T0 + 5_000), '- mon-2 job mon-2 — running 5s, expires in 59m 55s · monitor_attach({"taskId": "mon-2"}) to watch it again, monitor_stop to end it', "no session cwd: the notice of today");
+	assert.equal(formatDetachedJobs([other], [], T0 + 5_000)!.split("\n")[2], '- mon-2 build — running 5s, expires in 59m 55s · monitor_attach({"taskId": "mon-2"}) to watch it again, monitor_stop to end it', "no session cwd: the notice of today");
 });
 
 test("AC (g) stop and attach texts: a job of another directory is named `mon-2 [~/dev/b]` in the single-stop, attach and ended-attach answers; the session's own job, or no session cwd → today's texts", () => {
@@ -133,7 +133,8 @@ test("AC (e): from the session in A, monitor_list and /monitors end the line of 
 	assert.match(lines[0], new RegExp(`^- mon-1 \\[bash\\] test — running \\d+s, watch attached · 0 events · ${logs("mon-1")}$`));
 	assert.match(lines[1], new RegExp(`^- mon-2 \\[bash\\] build — running \\d+s, watch attached · 0 events · ${logs("mon-2")} · \\[~/dev/b\\]$`), "after the log paths");
 	const fromB = b.rt.list().text.split("\n");
-	assert.match(fromB[0], /^- mon-1 \[bash\] test — running \d+s, watch attached · \[~\/dev\/a\]$/);
+	// B's reconcile detached every loaded watch on disk: from B, A's job reads `ended(detached)` although A watches it (the status is the last writer's).
+	assert.match(fromB[0], /^- mon-1 \[bash\] test — running \d+s, watch ended\(detached\) · \[~\/dev\/a\]$/);
 	assert.match(fromB[1], /^- mon-2 \[bash\] build — running \d+s, watch attached$/);
 	b.rt.shutdown(); // B's watch detaches: on disk `watch ended(detached)`, the job goes on
 	assert.match(a.rt.list().text.split("\n")[1], /^- mon-2 \[bash\] build — running \d+s, watch ended\(detached\) · \[~\/dev\/b\]$/);

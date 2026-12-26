@@ -9,6 +9,7 @@ import { questionText } from "./blocked.ts";
 import type { JobExit, JobKillReason, JobRecord, JobState, WatchStatus } from "./jobs.ts";
 import { MONITORS_TAIL_LINES } from "./notice.ts";
 import type { LogPaths } from "./paths.ts";
+import { cwdSuffix, abbreviateHome } from "./paths.ts";
 import type { WatchCore } from "./watch-core.ts";
 
 export const NO_MONITORS_TEXT = "No running monitors.";
@@ -76,20 +77,21 @@ export function formatWatchStatus(watch: WatchStatus): string {
 export type StallView = (job: JobRecord) => boolean;
 const neverStalled: StallView = () => false;
 
-/** One job line for `monitor_list` and `/monitors`; a blocked job says so with its question, a stalled one (per `stalled`) says so. */
-export function formatJobLine(job: JobRecord, now = Date.now(), stalled = false): string {
+/** One job line for `monitor_list` and `/monitors`; a blocked job says so with its question, a stalled one (per `stalled`) says so; a job whose cwd is not `sessionCwd` ends with ` · [dir]` (`./paths.ts`). */
+export function formatJobLine(job: JobRecord, now = Date.now(), stalled = false, sessionCwd?: string): string {
 	const blocked = job.blocked.blocked ? `, blocked: ${questionText(job.blocked.question)}` : "";
 	const stall = stalled ? ", stalled" : "";
-	return `- ${job.id} [bash] ${job.description} — ${formatJobState(job, now)}${blocked}${stall}, watch ${formatWatchStatus(job.watch)}`;
+	return `- ${job.id} [bash] ${job.description} — ${formatJobState(job, now)}${blocked}${stall}, watch ${formatWatchStatus(job.watch)}${cwdSuffix(job.cwd, sessionCwd)}`;
 }
 
 /**
  * One job line for `/monitors` (the user's command): the `monitor_list` line
  * plus what the list leaves out — the events the job's watches delivered
- * (they outlive the watches) and the two log files.
+ * (they outlive the watches) and the two log files — with the cwd suffix
+ * (`sessionCwd` given) last, after the log paths.
  */
-export function formatJobMonitorsLine(job: JobRecord, eventsDelivered: number, now = Date.now(), stalled = false): string {
-	return `${formatJobLine(job, now, stalled)} · ${eventsDelivered} events · ${job.logs.stdout} · ${job.logs.stderr}`;
+export function formatJobMonitorsLine(job: JobRecord, eventsDelivered: number, now = Date.now(), stalled = false, sessionCwd?: string): string {
+	return `${formatJobLine(job, now, stalled)} · ${eventsDelivered} events · ${job.logs.stdout} · ${job.logs.stderr}${cwdSuffix(job.cwd, sessionCwd)}`;
 }
 
 /** What `/monitors <id>` needs of a job. */
@@ -97,16 +99,19 @@ export interface JobTailView extends JobStateView {
 	id: string;
 	description: string;
 	logs: LogPaths;
+	/** Where the job runs; a record without it (not produced by this format) reads `unknown`. */
+	cwd?: string;
 }
 
 /**
- * `/monitors <id>`: the job, its state, then the last lines of its stdout
- * log and — only when it has output — of its stderr log, tagged `[stderr]`.
- * The two logs are separate files, so they cannot be interleaved: stdout
- * first, stderr below, each under its path.
+ * `/monitors <id>`: the job, its state, where it runs (`cwd:`, always — the
+ * session's own jobs too), then the last lines of its stdout log and — only
+ * when it has output — of its stderr log, tagged `[stderr]`. The two logs
+ * are separate files, so they cannot be interleaved: stdout first, stderr
+ * below, each under its path.
  */
 export function formatJobTail(job: JobTailView, tails: { stdout: string[]; stderr: string[] }, now = Date.now(), max = MONITORS_TAIL_LINES): string {
-	const header = `${job.id} (${job.description}) — ${formatJobState(job, now)} · last ${max} lines`;
+	const header = `${job.id} (${job.description}) — ${formatJobState(job, now)} · last ${max} lines\ncwd: ${job.cwd ? abbreviateHome(job.cwd) : "unknown"}`;
 	if (tails.stdout.length === 0 && tails.stderr.length === 0) return `${header}\n(no output yet)`;
 	const body = (lines: string[]) => (lines.length === 0 ? "(no output)" : lines.join("\n"));
 	const out = [header, `Last lines of ${job.logs.stdout}:`, body(tails.stdout)];
@@ -124,10 +129,10 @@ export function formatMonitorsLine(watch: WatchCore, now = Date.now()): string {
 	return `${watch.id} [${watch.kind}] ${watch.description} — ${watch.events.eventCount} events, ${Math.round((now - watch.startedAt) / 1000)}s`;
 }
 
-/** The `monitor_list` text: the bullet list, or the no-monitors message. */
-export function formatMonitorList(jobs: JobRecord[], wsWatches: WatchCore[], now = Date.now(), isStalled: StallView = neverStalled): string {
+/** The `monitor_list` text: the bullet list (each job of another directory than `sessionCwd` ending with its cwd suffix), or the no-monitors message. */
+export function formatMonitorList(jobs: JobRecord[], wsWatches: WatchCore[], now = Date.now(), isStalled: StallView = neverStalled, sessionCwd?: string): string {
 	if (jobs.length === 0 && wsWatches.length === 0) return NO_MONITORS_TEXT;
-	return [...jobs.map((job) => formatJobLine(job, now, isStalled(job))), ...wsWatches.map((w) => formatWsLine(w, now))].join("\n");
+	return [...jobs.map((job) => formatJobLine(job, now, isStalled(job), sessionCwd)), ...wsWatches.map((w) => formatWsLine(w, now))].join("\n");
 }
 
 /** The `details` payload of `monitor_list`; `stalled` per job comes from `isStalled` (the active watch's flag). */
