@@ -64,6 +64,8 @@ test("AC (h) README: the quiet parameters and when to use them, the debounce wit
 	assert.match(readme, /until .*; do sleep 2; done/, "the until-loop pattern");
 	assert.match(readme, /legitimately silent/i, "and that it is legitimately silent → stallMs off");
 	assert.match(readme, /never killed/i, "a stall never kills the job");
+	assert.match(readme, /backtracking/, "notifyOn runs on every raw line in pi's own thread: keep the pattern simple (ReDoS)");
+	assert.match(readme, /timers included/, "the layer rule: watch-core.ts and stall-timer.ts are pure under the ledger's definition (no pi, no Node I/O), timers included");
 	assert.match(readme, /⚠/, "the stalled flag in the footer");
 	assert.match(readme, /stall-timer\.ts/, "the new module in the layout");
 	assert.doesNotMatch(readme, /outlives its watch|the job's, like `blocked`/i, "the flag is the watch's (spec R6): no job-level wording left");

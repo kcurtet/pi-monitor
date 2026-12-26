@@ -1,7 +1,9 @@
 /**
- * The lifecycle shared by every watch (pure bookkeeping: no timers beyond its
- * own, no delivery): pending lines with the drop-oldest cap, the batching of
- * events notices, the optional deadline and the single final notice.
+ * The lifecycle shared by every watch (pure bookkeeping under the ledger's
+ * rule — no pi, no Node I/O; its one host API is `setTimeout`, the same rule
+ * as `./stall-timer.ts`; no delivery): pending lines with the drop-oldest
+ * cap, the batching of events notices, the optional deadline and the single
+ * final notice.
  * The glue supplies `deliver` (format + send); bash watches get their lines
  * from `./bash-watch.ts`, ws watches from the glue's WebSocket handler.
  *
