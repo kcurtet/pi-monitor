@@ -88,8 +88,11 @@ test("AC (e): a job that exited with code 0 during the runtime → `exit 0` for 
 });
 
 test("AC (f): only jobs that ended in an earlier runtime → nothing to show; running and ended-now jobs in one line", () => {
-	// The registry is born empty at every session start (pi reloads the extensions on /new, /resume and /reload),
-	// so "ended in an earlier runtime" is today an empty list: no header, no line.
+	// pi evaluates the module once per process — only `/reload` re-evaluates it (`resource-loader.js` `reload()` clears the factory
+	// cache; `loader.js:508-536` keeps one factory per module and `:561` calls it per session) — so `/new`, `/resume` and `/fork`
+	// each get a fresh runtime from the same module (#13), with its own `bootAt`. The registry is not born empty since #8
+	// (`session_start` reconciles every session's records), but `footerJobs()` filters out what ended before this runtime's
+	// `bootAt`, so at this pure level "ended in an earlier runtime" is an empty list: no header, no line.
 	assert.equal(formatFooter([], T0 + S), undefined);
 	const mixed = formatFooter(
 		[job("mon-1", { state: "exited", exit: { code: 1, signal: null }, endedAt: T0 + S }), job("mon-2", { startedAt: T0 + 2 * S })],
