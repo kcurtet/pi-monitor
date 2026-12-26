@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 
+import { formatFooter } from "../src/footer.ts";
 import { groupAlive } from "../src/job.ts";
 import { BLOCKED_INSTRUCTION, renderNotice } from "../src/notice.ts";
 import { logPaths } from "../src/paths.ts";
@@ -481,4 +482,85 @@ test("blocked: a marker printed while monitor_stop's SIGTERM is pending (the job
 	assert.equal(h.blocked().length, 0, "no blocked notice");
 	await waitGroupGone(pgid, 6_000);
 	assert.equal(h.rt.jobs.get("mon-1")!.state, "killed");
+});
+
+test("AC (b) runtime: a started job is announced once (its record exists by then) and the footer source reports it — blocked while it prints the marker, killed after the stop; a job that never spawned is not announced", { timeout: 20_000 }, async () => {
+	const announced: number[] = [];
+	const h = harness({ onJobsChanged: () => announced.push(h.rt.jobs.size) });
+	h.start('echo "::monitor-blocked:: Final?"; sleep 30', { description: "build", persistent: true });
+	assert.deepEqual(announced, [1], "one announcement, after the record was added");
+	await waitFor(() => (h.rt.jobs.get("mon-1")!.blocked.blocked ? true : undefined), "the flag");
+	const source = h.rt.footerJobs();
+	assert.deepEqual(source.map(({ id, description, state, blocked, stalled }) => ({ id, description, state, blocked, stalled })), [{ id: "mon-1", description: "build", state: "running", blocked: true, stalled: false }]);
+	assert.equal(formatFooter(source, Date.now())!.text, "monitor 1 running · ⛔ mon-1 build 0s");
+	h.rt.stop({ taskId: "all" });
+	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
+	const after = h.rt.footerJobs();
+	assert.equal(after[0].blocked, false);
+	assert.equal(formatFooter(after, Date.now())!.text, "monitor 0 running · mon-1 build killed");
+	assert.deepEqual(announced, [1], "a stop changes no job set");
+
+	const file = join(mkdtempSync(join(tmpdir(), "pi-monitor-rt-")), "not-a-dir");
+	dirs.push(join(file, ".."));
+	writeFileSync(file, "");
+	const announced2: number[] = [];
+	const h2 = harness({ logDirectory: join(file, "pi-monitor"), onJobsChanged: () => announced2.push(h2.rt.jobs.size) });
+	h2.start("sleep 600");
+	await waitFor(() => h2.finals()[0], "the spawn error notice");
+	assert.deepEqual(announced2, [], "no job record, nothing for the footer: no announcement");
+});
+
+test("AC (g): /monitors <id> → the job's last 30 log lines: stdout first, stderr below with its tag when it has output", { timeout: 20_000 }, async () => {
+	const h = harness();
+	h.start(`for i in $(seq 1 45); do echo "out $i"; done; for i in 1 2 3; do echo "err $i" >&2; done; echo done; sleep 30`, { description: "build", persistent: true });
+	await waitFor(() => (readFileSync(logsOf(h).stdout, "utf8").endsWith("done\n") ? true : undefined), "the output on disk");
+	const result = h.rt.detail("mon-1");
+	assert.deepEqual(result.details, { taskId: "mon-1", found: true });
+	const lines = result.text.split("\n");
+	assert.equal(lines[0], "mon-1 (build) — running 0s · last 30 lines");
+	assert.equal(lines[1], `Last lines of ${logsOf(h).stdout}:`);
+	const out = lines.slice(2, 32);
+	assert.equal(out.length, 30);
+	assert.deepEqual([out[0], out[1], out.at(-1)], ["out 17", "out 18", "done"], "the last 30 lines: 46 were written (45 + done)");
+	assert.deepEqual(lines.slice(32), [`Last lines of ${logsOf(h).stderr} (tagged [stderr]):`, "[stderr] err 1", "[stderr] err 2", "[stderr] err 3"]);
+	assert.equal(lines.length, 36, "header, stdout label, 30 lines, stderr label, 3 lines");
+	h.rt.stop({ taskId: "all" });
+	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
+});
+
+test("AC (g): /monitors <id> with no stderr output shows stdout only; a job with nothing on disk yet says so; an unknown id and a WebSocket watch answer, never throw", { timeout: 20_000 }, async () => {
+	const h = harness();
+	h.start("echo hi; sleep 30", { persistent: true });
+	await waitFor(() => (readFileSync(logsOf(h).stdout, "utf8") === "hi\n" ? true : undefined), "the line on disk");
+	assert.equal(h.rt.detail("mon-1").text, `mon-1 (desc) — running 0s · last 30 lines\nLast lines of ${logsOf(h).stdout}:\nhi`);
+	h.rt.stop({ taskId: "all" });
+	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
+
+	const h2 = harness();
+	h2.start("sleep 30", { persistent: true });
+	await sleep(100);
+	assert.equal(h2.rt.detail("mon-1").text, "mon-1 (desc) — running 0s · last 30 lines\n(no output yet)");
+	h2.rt.stop({ taskId: "all" });
+	await waitGroupGone(h2.rt.jobs.get("mon-1")!.pgid, 2_000);
+
+	const unknown = h2.rt.detail("mon-9");
+	assert.deepEqual(unknown.details, { taskId: "mon-9", found: false });
+	assert.equal(unknown.text, "No job with taskId mon-9. /monitors lists the jobs of this session.");
+	const ws = h2.rt.detail("mon-404");
+	assert.equal(ws.details.found, false);
+});
+
+test("/monitors: each job line carries the events delivered by its watches (also once the watch ended) and both log paths; monitor_list's line is unchanged", { timeout: 20_000 }, async () => {
+	const h = harness();
+	h.start("echo a; echo b; sleep 30", { timeout_ms: 400 });
+	await waitFor(() => h.notices.find((n) => !n.isFinal && n.lines.length === 2), "the events notice");
+	const logs = logsOf(h);
+	assert.equal(h.rt.lines()[0], `- mon-1 [bash] desc — running 0s, watch attached · 2 events · ${logs.stdout} · ${logs.stderr}`);
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — running \d+s, watch attached$/, "monitor_list keeps its line");
+	await waitFor(() => h.finals().find((n) => n.reason === "deadline"), "the deadline notice");
+	assert.equal(h.rt.lines()[0], `- mon-1 [bash] desc — running 0s, watch ended(deadline) · 2 events · ${logs.stdout} · ${logs.stderr}`, "the count outlives the watch");
+	assert.equal(h.rt.eventsDelivered("mon-1"), 2);
+	assert.equal(h.rt.eventsDelivered("mon-404"), 0);
+	h.rt.stop({ taskId: "all" });
+	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
 });

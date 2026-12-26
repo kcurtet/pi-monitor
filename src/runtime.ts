@@ -11,11 +11,12 @@
 import { type BashJob, type JobStream } from "./bash-job.ts";
 import { createBashWatch, STDERR_TAG, watchBashJob, type BashWatch } from "./bash-watch.ts";
 import { feedLine, notBlocked } from "./blocked.ts";
+import { formatFooter, type FooterJob } from "./footer.ts";
 import { JobRegistry, watchEndReason, type JobExit, type JobRecord, type JobState } from "./jobs.ts";
-import { formatJobEnded, lastLines } from "./notice.ts";
+import { formatJobEnded, lastLines, tailLines } from "./notice.ts";
 import type { LogPaths } from "./paths.ts";
 import { resolveWatchPolicy, type PolicyDefaults, type WatchPolicy, type WatchPolicyParams } from "./policy.ts";
-import { formatJobLine, formatJobState, formatMonitorList, formatWsLine, monitorListDetails, WatchRegistry } from "./registry.ts";
+import { formatJobState, formatJobMonitorsLine, formatJobTail, formatMonitorList, formatWsLine, monitorListDetails, WatchRegistry } from "./registry.ts";
 import { formatAttachResult, formatStarted, formatStopped } from "./results.ts";
 import { readLastLines } from "./tail.ts";
 import { createTaskIdAssigner } from "./task-id.ts";
@@ -34,6 +35,8 @@ export interface MonitorRuntimeOptions {
 	escalateMs?: number;
 	/** Test seam over the policy's default deadline (10 min); the maximum stays the 24 h constant. */
 	defaultTimeoutMs?: number;
+	/** Called whenever a job is added (its record exists by then) — the footer starts watching from there. */
+	onJobsChanged?: () => void;
 }
 
 export interface MonitorStartParams extends WatchPolicyParams {
@@ -67,6 +70,8 @@ export class MonitorRuntime {
 	readonly watches = new WatchRegistry<Watch>();
 	/** The process handle of every job started in this runtime, watched or not. */
 	private readonly handles = new Map<string, BashJob>();
+	/** Events already delivered by the watches that ended on a job (the attached watch's are still on its core). */
+	private readonly delivered = new Map<string, number>();
 	private readonly options: MonitorRuntimeOptions;
 	private readonly nextId: () => string;
 	private readonly policy: PolicyDefaults;
@@ -91,6 +96,7 @@ export class MonitorRuntime {
 		const id = this.nextId();
 		const watch = params.command !== undefined ? this.startBash(id, params.command, params.description, policy) : this.startWs(id, params.ws!, params.description, policy);
 		const logs = watch.bash?.logs;
+		if (this.jobs.get(id)) this.options.onJobsChanged?.();
 		return {
 			text: formatStarted({ id, description: params.description, kind: params.command !== undefined ? "command" : "websocket", policy, logs }),
 			details: { taskId: id, kind: watch.core.kind, source: params.command !== undefined ? "command" : "websocket", timeoutMs: policy.timeoutMs, persistent: policy.persistent, description: params.description, ...(logs ? { logs } : {}) },
@@ -174,11 +180,34 @@ export class MonitorRuntime {
 		return { text: formatMonitorList(jobs, ws, now), details: monitorListDetails(jobs, ws, now) };
 	}
 
-	/** One line per entry, in list order (what `/monitors` notifies). */
+	/** One line per entry, in list order (what `/monitors` shows): jobs with their events and log paths, then the ws watches. */
 	lines(): string[] {
 		const { jobs, ws } = this.overview();
 		const now = this.now;
-		return [...jobs.map((job) => formatJobLine(job, now)), ...ws.map((w) => formatWsLine(w, now))];
+		return [...jobs.map((job) => formatJobMonitorsLine(job, this.eventsDelivered(job.id), now)), ...ws.map((w) => formatWsLine(w, now))];
+	}
+
+	/** `/monitors <id>`: the job's last log lines; an unknown id and a ws watch are answers, not throws. */
+	detail(taskId: string): OpResult<{ taskId: string; found: boolean }> {
+		const job = this.jobs.get(taskId);
+		if (!job) {
+			const watch = this.watches.get(taskId);
+			if (watch && !watch.bash) return { text: `${taskId} (${watch.core.description}) is a WebSocket watch: it has no job and no log.`, details: { taskId, found: false } };
+			return { text: `No job with taskId ${taskId}. /monitors lists the jobs of this session.`, details: { taskId, found: false } };
+		}
+		const tails = { stdout: tailLines(readLastLines(job.logs.stdout)), stderr: tailLines(readLastLines(job.logs.stderr)) };
+		return { text: formatJobTail(job, tails, this.now), details: { taskId, found: true } };
+	}
+
+	/** Events a job's watches delivered so far: the ended ones' (kept) plus the attached one's. */
+	eventsDelivered(taskId: string): number {
+		const watch = this.watches.get(taskId);
+		return (this.delivered.get(taskId) ?? 0) + (watch?.bash ? watch.core.events.eventCount : 0);
+	}
+
+	/** What the footer shows (`./footer.ts`): the jobs of this runtime. `stalled` is the quiet-watches ticket's flag, false until then. */
+	footerJobs(): FooterJob[] {
+		return this.jobs.list().map((job) => ({ id: job.id, description: job.description, startedAt: job.startedAt, endedAt: job.endedAt, state: job.state, exit: job.exit, blocked: job.blocked.blocked, stalled: false }));
 	}
 
 	/** Session shutdown: every watch ends without a notice and every running job is killed. */
@@ -261,7 +290,10 @@ export class MonitorRuntime {
 	/** Every watch end, noticed or not: forget it and record why on the job. */
 	private onEnded(core: WatchCore): void {
 		this.watches.remove(core.id);
-		if (core.kind === "bash") this.jobs.watchEnded(core.id, watchEndReason(core.endReason ?? "ended"));
+		if (core.kind === "bash") {
+			this.jobs.watchEnded(core.id, watchEndReason(core.endReason ?? "ended"));
+			this.delivered.set(core.id, (this.delivered.get(core.id) ?? 0) + core.events.eventCount);
+		}
 	}
 
 	/**
