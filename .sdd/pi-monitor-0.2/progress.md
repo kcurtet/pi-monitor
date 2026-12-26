@@ -294,5 +294,38 @@ Cleanup: the smoke's `mon-1.stdout.log` (9 bytes) and `mon-1.stderr.log` (0 byte
 - The ticket's "It updates every second while any job runs" is implemented literally: the timer exists only while a job runs; with only ended jobs on the line nothing refreshes (nothing changes) — the line still stays until the session ends or the jobs are gone.
 - `/monitors` (no argument) gained the events count and both log paths on each job line, as R1 asks — `monitor_list`'s line is untouched.
 - `stalled` is rendered (`⚠`, warning) from a `FooterJob.stalled` input that is always false until #7.
+- `/monitors` is a single multi-line message (list and tail): it corrects a latent bug — in a live TUI, v0.1 (and every ticket until this one) showed only the **last** job, because consecutive notifies collapse into the previous status line (`interactive-mode.js:3309-3324`).
 
 Not verified: the status line, `/monitors` and `/monitors <id>` in a **live TUI** — final pass with Kevin (print mode has no footer; the colours, the truncation by pi's footer, the collapsing of back-to-back notifies and the multi-line message are each established from pi's source, not seen on screen); RPC mode's `setStatus` forwarding; a job still running across a `/reload` (it is killed at shutdown today — #8 changes that); macOS.
+
+### Fix round — fresh-context review of `hd/pi-monitor-t6` (verdict MERGE, minors accepted; one commit per fix, RED → GREEN)
+
+Commits 6f78039 (README), 817fe05 (cut on characters), 615a569 (contained tick), f15d33d (real-timer seam), 5bd4d01 (branch cover), then this ledger commit.
+
+Colours confirmed (reviewer, in the terminal, plus the sources): `setStatus` takes a plain string and pi's footer sanitises only whitespace — `sanitizeStatusText` replaces `[\r\n\t]` and collapses spaces, an ESC byte is untouched (`dist/modes/interactive/components/footer.js:11-17`); `theme.fg(color, text)` emits SGR sequences inside the string (`dist/modes/interactive/theme/theme.js`, `fg`); the joined status line is cut by pi-tui's `truncateToWidth`, which measures with `visibleWidth` and so respects ANSI (`pi-tui/dist/utils.js:1166`). Per-segment colours inside the one `pi-monitor` status are therefore sound, and a theme change re-colours the line because `ctx.ui.theme` is a getter (`interactive-mode.js:2279-2281`).
+
+- 1. README:21 — the example showed a stalled job *after* a plain running one and a count of 3 with 5 jobs. Replaced by the verbatim output of `formatFooter` for those five jobs (`monitor 5 running · ⛔ mon-3 deploy 5s · ⚠ mon-4 test 1m 05s · mon-1 build 12s · +2 more`, printed by a throwaway script, not typed from memory); the `/monitors` sentence says `N events` as the line prints (Ruling "events delivered"). 6f78039.
+- 2. `shortDescription` cut by UTF-16 code units: `"😀".repeat(11)` (22 units, 11 characters) → 9 emoji + a lone high surrogate + `…`. RED: `actual: '😀😀😀😀😀😀😀😀😀\ud83d…'`, `expected: '😀😀😀😀😀😀😀😀😀😀😀'`. Fix: the threshold and the cut are on code points (`Array.from`); the ASCII edge is unchanged (19 + `…`, still tested). Tests: 11 emoji unchanged and well-formed (11 characters fit in 20), 30 emoji → 19 + `…`, 21 `⛔` (BMP) → 19 + `…`, an emoji on the old 19-unit edge kept whole or dropped whole, the footer line of an emoji description. **Note on the reviewer's expected value**: "11 emoji → 10 emoji + …" is not what a character-based cut yields — 11 characters do not exceed 20, so nothing is cut; 10 + `…` is reachable by no single rule that also keeps the ASCII edge at 19 + `…` (it would need the ellipsis outside the budget for emoji and inside it for ASCII). The property asked for (well-formed, cut on code points) holds; if display columns are wanted instead, that is a different rule (pi-tui's `visibleWidth`) and a one-line change. 817fe05.
+- 3. The tick called `refresh()` bare: a throw from `render` or the sink's `set` in a timer reached `uncaughtException`, and pi answers with `process.exit(1)` (`dist/modes/interactive/interactive-mode.js:3815-3833`: "exiting due to uncaughtException" → exit 1) — the whole session, every monitored job orphaned, over a display refresh. RED: `Error: setStatus failed` surfaced by the test's `process.once("uncaughtException")` trap. Fix: `tick()` catches, stops the timer and clears once (a failing `clear` swallowed too); `refresh()` called directly keeps throwing to its caller (a tool error, as before). Test: sink throwing on the 2nd `set` → nothing escaped, no render after the failure, `clear` once, `active` false. 615a569.
+- 4. The unref test's seam returned a fake `{ unref }`: `clearInterval(wrapper)` was a no-op, the real interval leaked until exit, and under the mutation "no `unref()`" the suite hung (reviewer: exit 124 at 25 s). Fix: the seam returns the **real** `Timeout` with `unref` spied (calling through), the controller is stopped in a `finally`, the timer is checked with `hasRef()`, the global restored in a `finally`. Verification below. f15d33d.
+- 5. Uncovered branch `line === undefined → stopTimer()` (reviewer's mutation c2b: 15/15 green). Test with the real `formatFooter` as the source: a running job, then an empty list → `clear` once, the real `clearInterval` called once (seam over `globalThis.clearInterval`), no tick in the next 80 ms, `active` false; a job coming back re-arms the interval. No production change was needed (`render` is re-read on every `refresh`). Green on arrival — its red is the mutation (below). 5bd4d01.
+
+Mutation table (re-run here on the fixed tree, each restored byte-identical with `cmp`; the reviewer's labels):
+
+| Mutation | Reviewer (before) | Now (after) |
+|---|---|---|
+| a — README order | wrong order in the example | docs, not a mutation: example = real output (6f78039) |
+| b — code-unit cut | lone surrogate before `…` | red, `\ud83d…` vs the 11 emoji (817fe05) |
+| c1 — `this.timer.unref?.()` removed | red **and the suite hung** (exit 124 at 25 s) | red: file 4 pass / 1 fail (`unref() was called on the interval`), exit 1 in **0.43 s**; whole suite 109/110 in **17.4 s**, exit 1 — it ends (f15d33d) |
+| c2a — (label of the review; the exact mutation was not handed over) | reported covered | not re-run here |
+| c2b — `stopTimer()` removed from the `undefined` branch | 15/15 green (no coverage) | red: 5 pass / 1 fail (`the interval was cleared`) (5bd4d01) |
+| d — tick without try/catch (`this.refresh()` bare) | uncaught exception | red: 5 pass / 1 fail (`Error: setStatus failed` caught by the trap) (615a569) |
+| d2 — (label of the review; not specified in the hand-off) | — | not re-run here |
+
+Counts: `node --test` → `tests 111, pass 111, fail 0`, 17.2 s (108 before the round + 3: the character cut, the contained tick, the branch cover); `npx -y -p typescript tsc -p tsconfig.check.json` → exit 0. No new smoke (the glue is untouched in this round).
+
+Cleanup: `git status --short` empty; 0 `sleep 30|300|600`; no `/tmp/t6-*` (the throwaway example script and the mutation backups deleted), no `/tmp/pi-monitor-rt-*`; `~/.pi/agent/pi-monitor` absent; no process killed by name.
+
+Deferred to closeout: the source check of `index.ts` is fragile (regexes over the glue's text; suggestion: structural checks, or move the bodies of `session_start` and `/monitors` into `src/` with `{ ui, runtime }` injected); RPC mode's `setStatus` forwarding (never run); `/reload` with a live job (#8 changes what shutdown kills).
+
+Not verified (unchanged): the status line, `/monitors` and `/monitors <id>` in a live TUI — final pass with Kevin.
