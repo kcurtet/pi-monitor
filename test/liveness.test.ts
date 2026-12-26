@@ -56,8 +56,8 @@ async function diedUnwatched(): Promise<{ b: Harness; pgid: number }> {
  * (restored by the runner): what a liveness check costs is one `kill(-pgid, 0)`
  * per job, and nothing else in these windows signals.
  */
-function recordKills(t: TestContext): number[][] {
-	const calls: number[][] = [];
+function recordKills(t: TestContext): [number, string | number | undefined][] {
+	const calls: [number, string | number | undefined][] = [];
 	const original = process.kill;
 	t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
 		calls.push([pid, signal]);
@@ -170,22 +170,23 @@ test("the footer tick reads memory only: a job another session started since is 
 	assert.deepEqual(source.jobs.map((job) => job.id), ["mon-1"], "and still shown from memory");
 });
 
-test("a running record with no usable pgid (0, negative, not an integer, absent) is left alone by every listing — never a false `exited`", { timeout: 20_000 }, () => {
+test("a running record with no usable pgid (0, negative, not an integer, beyond a pid's range, absent) is left alone by every listing — never a false `exited`", { timeout: 20_000 }, () => {
 	const h = harness();
 	const now = Date.now();
 	const record = (id: string, pgid: number): JobRecord => ({ id, description: "legacy", command: "sleep 30", cwd: process.cwd(), pid: pgid, pgid, startedAt: now - 5_000, state: "running", exit: undefined, endedAt: undefined, logs: logPaths(h.dir, id), policy: resolveWatchPolicy({}), blocked: notBlocked(), watch: { status: "ended", reason: "detached" } });
 	h.rt.jobs.add(record("mon-1", 0));
 	h.rt.jobs.add(record("mon-2", -5));
 	h.rt.jobs.add(record("mon-3", 1.5));
+	h.rt.jobs.add(record("mon-5", 2 ** 31)); // an integer `kill` refuses
 	const absent = record("mon-4", 7);
 	delete (absent as { pgid?: number }).pgid;
 	h.rt.jobs.add(absent);
 	const states = () => h.rt.jobs.list().map((job) => job.state);
 	for (const call of [() => h.rt.list(), () => h.rt.lines(), () => h.rt.detail("mon-1"), () => h.rt.detail("mon-4"), () => h.rt.footerJobs()]) {
 		call();
-		assert.deepEqual(states(), ["running", "running", "running", "running"]);
+		assert.deepEqual(states(), ["running", "running", "running", "running", "running"]);
 	}
-	assert.equal(h.rt.footerJobs().jobs.length, 4, "still running, still shown");
+	assert.equal(h.rt.footerJobs().jobs.length, 5, "still running, still shown");
 });
 
 test("README: a job that ended while nobody watched is recorded at the next listing or footer tick, not only at the next session start", () => {

@@ -14,6 +14,10 @@
  * session; `reconcile()`, called at every `session_start`, reloads the file,
  * checks each running job (dead → `exited(unknown)`, blocked replay, TTL),
  * prunes the old terminal jobs and returns the `detached-jobs` notice.
+ * Liveness is also checked whenever the jobs are listed — `list()`,
+ * `lines()`, `detail()`, `footerJobs()` — for every running job this runtime
+ * holds no handle for (`checkLiveness`), so a job that ended while nobody
+ * watched does not read `running` until the next session start.
  */
 
 import { observeJob, type BashJob, type JobStream } from "./bash-job.ts";
@@ -28,7 +32,7 @@ import { DEFAULT_TTL_MS, InvalidNotifyOn, isEventLine, notifyOnText, resolveTtlM
 import { detachedWatch, emptyRegistry, isPastTtl, merge, prunable, replayBlocked, replayLines, type RegistryFile } from "./registry-file.ts";
 import { createRegistryStore, type RegistryStore } from "./registry-store.ts";
 import { formatJobState, formatJobMonitorsLine, formatJobTail, formatMonitorList, formatWsLine, monitorListDetails, WatchRegistry } from "./registry.ts";
-import { formatAttachResult, formatInvalidNotifyOn, formatStarted, formatStopped } from "./results.ts";
+import { formatAttachResult, formatInvalidNotifyOn, formatStarted, formatStopped, MONITOR_LIST_NOTE } from "./results.ts";
 import { readLastLines } from "./tail.ts";
 import { createTaskIdAssigner } from "./task-id.ts";
 import { WatchCore, type WatchCoreOptions } from "./watch-core.ts";
@@ -299,17 +303,20 @@ export class MonitorRuntime {
 		return { text: `No running monitor with taskId ${taskId}. Use monitor_list to see running watches.`, details: { stopped: [] } };
 	}
 
-	/** `monitor_list` and `/monitors`: jobs running first with their watch status, then the ws watches. */
+	/** `monitor_list` and `/monitors`: jobs running first with their watch status, then the ws watches. The text ends with `MONITOR_LIST_NOTE` when the listing checked a job this runtime holds no handle for. */
 	list(): OpResult<ReturnType<typeof monitorListDetails>> {
 		this.refresh();
+		const checked = this.checkLiveness();
 		const { jobs, ws } = this.overview();
 		const now = this.now;
-		return { text: formatMonitorList(jobs, ws, now, this.isStalled, this.sessionCwd), details: monitorListDetails(jobs, ws, now, this.isStalled) };
+		const text = formatMonitorList(jobs, ws, now, this.isStalled, this.sessionCwd);
+		return { text: checked > 0 ? `${text}\n${MONITOR_LIST_NOTE}` : text, details: monitorListDetails(jobs, ws, now, this.isStalled) };
 	}
 
 	/** One line per entry, in list order (what `/monitors` shows): jobs with their events and log paths, then the ws watches. */
 	lines(): string[] {
 		this.refresh();
+		this.checkLiveness();
 		const { jobs, ws } = this.overview();
 		const now = this.now;
 		return [...jobs.map((job) => formatJobMonitorsLine(job, this.eventsDelivered(job.id), now, this.isStalled(job), this.sessionCwd)), ...ws.map((w) => formatWsLine(w, now))];
@@ -318,6 +325,7 @@ export class MonitorRuntime {
 	/** `/monitors <id>`: the job's last log lines; an unknown id and a ws watch are answers, not throws. */
 	detail(taskId: string): OpResult<{ taskId: string; found: boolean }> {
 		this.refresh();
+		this.checkLiveness();
 		const job = this.jobs.get(taskId);
 		if (!job) {
 			const watch = this.watches.get(taskId);
@@ -343,8 +351,16 @@ export class MonitorRuntime {
 	 * Plus how many other jobs are running: the footer collapses them into one
 	 * count. A job of another directory that ended without this runtime
 	 * touching it is in neither (it is in `monitor_list` / `/monitors`).
+	 *
+	 * Nothing is reloaded here — the tick reads memory (a job another session
+	 * started since is in neither half until this session's next tool call) —
+	 * but the running jobs without a handle are checked (`checkLiveness`):
+	 * the tick is what finds a job that ended while nobody watched when no
+	 * tool is called; one found dead is recorded once and the line of this
+	 * very render already carries its outcome.
 	 */
 	footerJobs(): FooterSource {
+		this.checkLiveness();
 		const sessionCwd = this.sessionCwd;
 		const jobs: FooterJob[] = [];
 		let elsewhere = 0;
@@ -601,6 +617,32 @@ export class MonitorRuntime {
 		this.persist();
 	}
 
+	/**
+	 * List-time liveness: every `running` record this runtime holds no
+	 * process handle for — a job another runtime started, or one whose handle
+	 * went with a shutdown — is checked against the process table, one
+	 * `kill(pgid, 0)` each; one whose group is gone ended while nobody watched
+	 * and is recorded `exited(unknown)` through `recordGone`, the path the
+	 * session start uses. Once per job: the record leaves `running`, so the
+	 * next call finds nothing to check for it. A job with a handle is none of
+	 * this check's business (its handle reports the exit, with its code); a
+	 * record whose pgid is not one a process group can have is left alone
+	 * (`groupAlive` would answer false for it, and a record must never turn
+	 * `exited` on that). Nothing is reloaded: the callers that read the file
+	 * did so already (`refresh()`), and the footer tick must not. Returns how
+	 * many jobs were checked.
+	 */
+	private checkLiveness(): number {
+		if (this.shutDown) return 0; // a shut-down runtime records and saves nothing
+		let checked = 0;
+		for (const job of this.jobs.running()) {
+			if (this.handles.has(job.id) || !probeablePgid(job.pgid)) continue;
+			checked++;
+			if (!groupAlive(job.pgid)) this.recordGone(job);
+		}
+		return checked;
+	}
+
 	private recordExit(id: string, exit: JobExit): void {
 		if (this.shutDown) return; // a dead runtime writes nothing: the next session's reconcile records it
 		this.refresh(); // the record may already be terminal on disk (another session stopped it, a reconcile found it gone): never overwritten from here
@@ -685,6 +727,11 @@ export class MonitorRuntime {
 /** Whether any policy parameter was given (then the whole policy comes from the call; none → the job's last policy is restored). */
 function hasPolicyParams(params: WatchPolicyParams): boolean {
 	return params.timeout_ms !== undefined || params.persistent !== undefined || params.notifyOn !== undefined || params.untilExit !== undefined || params.stallMs !== undefined;
+}
+
+/** A record's pgid that may be probed (`kill(-pgid, 0)`): a positive integer within the range a pid can have. Anything else — 0 (never spawned), absent, fractional, out of range — is not a process group, and is left alone rather than found dead. */
+function probeablePgid(pgid: number): boolean {
+	return Number.isInteger(pgid) && pgid > 0 && pgid <= 0x7fff_ffff;
 }
 
 function expiresAtMs(job: JobRecord): number {
