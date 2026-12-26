@@ -18,6 +18,7 @@ const pgids: number[] = [];
 const dirs: string[] = [];
 after(() => {
 	for (const pgid of pgids) {
+		if (pgid <= 0) continue; // a job that never spawned has no group — and kill(0, …) would be our own
 		try {
 			process.kill(-pgid, "SIGKILL");
 		} catch {
