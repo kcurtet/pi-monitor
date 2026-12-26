@@ -8,7 +8,7 @@
 
 import { questionText } from "./blocked.ts";
 import { formatElapsed } from "./footer.ts";
-import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, InvalidNotifyOn, type WatchPolicy } from "./policy.ts";
+import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, InvalidNotifyOn, type RefusalResult, type WatchPolicy } from "./policy.ts";
 import type { LogPaths } from "./paths.ts";
 
 const seconds = (ms: number) => Math.max(0, Math.round(ms / 1000));
@@ -18,10 +18,10 @@ const HOURS = MAX_TIMEOUT_MS / 3_600_000;
 
 /**
  * The `notifyOn` parameter's description (`monitor` and `monitor_attach` share it): the format
- * with its example, so it is not guessed — an agent wrote `/tick/` and got a regex matching the
- * delimiters (issue #16).
+ * with its example, so it is not guessed — so an agent does not write `/tick/` and get a regex
+ * that matches the delimiters.
  */
-export const NOTIFY_ON_TEXT = "JavaScript regular expression, written as tick, /tick/ or /tick/i: a leading / opens the literal spelling (closed by the next /, the rest flags i, m, s); a pattern that itself starts with a slash escapes it (\\/api\\/). Case-sensitive unless i. Only output lines matching it become events — everything still goes to the log files. For chatty output.";
+export const NOTIFY_ON_TEXT = "JavaScript regular expression, written as tick, /tick/ or /tick/i: a leading / opens the literal spelling (closed by the next unescaped /, the rest flags i, m, s); a pattern that itself starts with a slash escapes it (\\/api\\/). Case-sensitive unless i. Only output lines matching it become events — everything still goes to the log files. For chatty output.";
 
 /**
  * A `notifyOn` that does not compile: one line for the model — the pattern as given, the
@@ -30,7 +30,7 @@ export const NOTIFY_ON_TEXT = "JavaScript regular expression, written as tick, /
  * "Signaling errors"). `consequence` says what did not happen (`Nothing was started.` / `No
  * watch was created; the job's policy is untouched.`).
  */
-export function formatInvalidNotifyOn(err: InvalidNotifyOn, consequence: string): { text: string; details: { parameter: "notifyOn"; pattern: string; reason: string }; isError: true } {
+export function formatInvalidNotifyOn(err: InvalidNotifyOn, consequence: string): RefusalResult {
 	return {
 		text: `${err.message} ${consequence} Write it as tick, /tick/ or /tick/i (flags i, m, s); a pattern that itself starts with a slash escapes it (\\/api\\/).`,
 		details: { parameter: "notifyOn", pattern: err.pattern, reason: err.reason },

@@ -24,7 +24,7 @@ import { formatFooter, type FooterJob } from "./footer.ts";
 import { JobRegistry, UNKNOWN_EXIT, watchEndReason, type JobExit, type JobKillReason, type JobRecord, type JobState } from "./jobs.ts";
 import { formatDetachedJobs, formatJobEnded, lastLines, tailLines } from "./notice.ts";
 import { logDirectory, type LogPaths } from "./paths.ts";
-import { DEFAULT_TTL_MS, InvalidNotifyOn, isEventLine, notifyOnText, resolveTtlMs, resolveWatchPolicy, type PolicyDefaults, type TtlParams, type WatchPolicy, type WatchPolicyParams } from "./policy.ts";
+import { DEFAULT_TTL_MS, InvalidNotifyOn, isEventLine, notifyOnText, resolveTtlMs, resolveWatchPolicy, type PolicyDefaults, type PolicyRefusal, type RefusalResult, type TtlParams, type WatchPolicy, type WatchPolicyParams } from "./policy.ts";
 import { detachedWatch, emptyRegistry, isPastTtl, merge, prunable, replayBlocked, replayLines, type RegistryFile } from "./registry-file.ts";
 import { createRegistryStore, type RegistryStore } from "./registry-store.ts";
 import { formatJobState, formatJobMonitorsLine, formatJobTail, formatMonitorList, formatWsLine, monitorListDetails, WatchRegistry } from "./registry.ts";
@@ -76,24 +76,8 @@ export interface OpResult<T = Record<string, unknown>> {
 	isError?: boolean;
 }
 
-/** The details of a refused `notifyOn` (`monitor` and `monitor_attach`): no task was touched. */
-export interface PolicyRefusal {
-	parameter: "notifyOn";
-	pattern: string;
-	reason: string;
-	/** `monitor_attach` only: the job it was about to re-watch. */
-	taskId?: string;
-	attached?: false;
-}
-
-/** A refused parameter as a tool answers it: the error result, `isError` set (built by `formatInvalidNotifyOn`, `./results.ts`). */
-export interface RefusalResult {
-	text: string;
-	details: PolicyRefusal;
-	isError: true;
-}
-
-const isRefusal = (value: WatchPolicy | RefusalResult): value is RefusalResult => "text" in value;
+/** A refusal is told apart by `isError`, never by the shape of its details (see `refusal`). */
+const isRefusal = (value: WatchPolicy | RefusalResult): value is RefusalResult => (value as { isError?: unknown }).isError === true;
 
 interface Watch {
 	core: WatchCore;
@@ -144,7 +128,7 @@ export class MonitorRuntime {
 	}
 
 	/** `monitor`: start a job (or a ws watch) and its watch. */
-	start(params: MonitorStartParams): OpResult<{ taskId: string; kind: WatchCore["kind"]; source: "command" | "websocket"; timeoutMs: number; persistent: boolean; description: string; untilExit: boolean; stallMs?: number; notifyOn?: string; logs?: LogPaths; ttlMs?: number; expiresAt?: number } > {
+	start(params: MonitorStartParams): OpResult<{ taskId: string; kind: WatchCore["kind"]; source: "command" | "websocket"; timeoutMs: number; persistent: boolean; description: string; untilExit: boolean; stallMs?: number; notifyOn?: string; logs?: LogPaths; ttlMs?: number; expiresAt?: number }> {
 		const hasCmd = params.command !== undefined;
 		const hasWs = params.ws !== undefined;
 		if (hasCmd === hasWs) throw new Error("Provide exactly one of `command` or `ws`.");
@@ -152,7 +136,7 @@ export class MonitorRuntime {
 		this.refresh(); // ids come from the merged registry: a job another session started is never overwritten by a colliding id
 		// The TTL is the job's, fixed at birth (an invalid one throws here, before anything is started); the watch deadline never outlives it (spec R4).
 		const ttlMs = hasCmd ? resolveTtlMs(params.ttl_ms) : undefined;
-		// An invalid notifyOn is an error result, before anything is started (issue #16).
+		// An invalid notifyOn is an error result, before anything is started.
 		const resolved = this.policyOrRefusal(params, ttlMs === undefined ? this.policy : { ...this.policy, maxMs: ttlMs }, "Nothing was started.");
 		if (isRefusal(resolved)) return this.refusal(resolved);
 		const policy = hasCmd ? resolved : { ...resolved, stallMs: 0 }; // stallMs promises a stalled job: a ws watch has none and ignores it, so its effective policy drops it, and the text and details follow
@@ -187,7 +171,7 @@ export class MonitorRuntime {
 	 * active watch (one per job) and an ended job (its exit and last lines
 	 * instead) are answers, not throws.
 	 */
-	attach(params: MonitorAttachParams): OpResult<{ taskId: string; attached: boolean; blocked: boolean; stalled: boolean; question?: string; policyRestored?: boolean; timeoutMs?: number; persistent?: boolean; untilExit?: boolean; stallMs?: number; notifyOn?: string; state?: JobState; exit?: JobExit | null } > {
+	attach(params: MonitorAttachParams): OpResult<{ taskId: string; attached: boolean; blocked: boolean; stalled: boolean; question?: string; policyRestored?: boolean; timeoutMs?: number; persistent?: boolean; untilExit?: boolean; stallMs?: number; notifyOn?: string; state?: JobState; exit?: JobExit | null }> {
 		const { taskId } = params;
 		this.refresh();
 		const job = this.jobs.get(taskId);
@@ -205,7 +189,7 @@ export class MonitorRuntime {
 			return { text: `${taskId} (${job.description}) already has an active watch — one watch per job. Its notices keep arriving; monitor_stop it first if you want a watch with another policy.`, details: { taskId, attached: false, blocked: job.blocked.blocked, stalled: this.isStalled(job) } };
 		}
 		const restore = !hasPolicyParams(params);
-		// An invalid notifyOn is an error result, before the watch exists (issue #16): the job's policy is left as it was.
+		// An invalid notifyOn is an error result, before the watch exists: the job's policy is left as it was.
 		const resolved = restore ? job.policy : this.policyOrRefusal(params, this.policy, `No watch was created for ${taskId}; its policy is untouched.`);
 		if (isRefusal(resolved)) return this.refusal(resolved, { taskId, attached: false });
 		const policy = resolved;
@@ -232,7 +216,7 @@ export class MonitorRuntime {
 		};
 	}
 
-	/** The watch policy of a call, or the error result the tool answers when its `notifyOn` does not compile (anything else a parameter throws stays a throw). */
+	/** The watch policy of a call, or the error result the tool answers when its `notifyOn` does not compile; the other parameter checks still throw. */
 	private policyOrRefusal(params: WatchPolicyParams, defaults: PolicyDefaults, consequence: string): WatchPolicy | RefusalResult {
 		try {
 			return resolveWatchPolicy(params, defaults);

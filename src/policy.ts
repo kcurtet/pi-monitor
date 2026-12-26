@@ -16,7 +16,7 @@ export const MAX_EVENTS_PER_NOTICE = 15;
 export const MAX_LINE_LENGTH = 500;
 export const MAX_PENDING = 200; // drop-oldest cap on buffered lines
 
-/** The flags `notifyOn` honours in its `/…/flags` spelling — the three the issue names; any other letter refuses the pattern like a syntax error. */
+/** The flags `notifyOn` honours in its `/…/flags` spelling — the three honoured; any other letter refuses the pattern like a syntax error. */
 export const NOTIFY_ON_FLAGS = "ims";
 
 /** A `notifyOn` that does not compile: the message names the parameter, the pattern as given and the engine's reason (both kept as fields for the tool's `details`). */
@@ -28,6 +28,23 @@ export class InvalidNotifyOn extends Error {
 		this.pattern = pattern;
 		this.reason = reason;
 	}
+}
+
+/** The details of a refused `notifyOn` (`monitor` and `monitor_attach`): no task was touched. */
+export interface PolicyRefusal {
+	parameter: "notifyOn";
+	pattern: string;
+	reason: string;
+	/** `monitor_attach` only: the job it was about to re-watch. */
+	taskId?: string;
+	attached?: false;
+}
+
+/** A refused parameter as a tool answers it: the error result, `isError` set (built by `formatInvalidNotifyOn`, `./results.ts`). */
+export interface RefusalResult {
+	text: string;
+	details: PolicyRefusal;
+	isError: true;
 }
 
 /** The quiet-watch parameters (spec R5), as `monitor` and `monitor_attach` take them. */
@@ -101,7 +118,8 @@ export function resolveWatchPolicy(params: WatchPolicyParams, defaults: PolicyDe
 /**
  * The quiet part: `notifyOn` as a real RegExp (an invalid pattern throws —
  * the tools refuse it before starting anything; the empty string is no
- * filter at all, not a regex that matches everything), `untilExit` only when
+ * filter at all, not a regex that matches everything — and neither is an
+ * empty literal source, `//`), `untilExit` only when
  * true, `stallMs` only when positive.
  */
 export function resolveQuietPolicy(params: QuietPolicyParams): QuietPolicy {
@@ -115,10 +133,12 @@ export function resolveQuietPolicy(params: QuietPolicyParams): QuietPolicy {
 /**
  * `notifyOn` as written, into its source and flags — one grammar for the tool parameter, the
  * registry and the details: `tick` is the bare pattern; `/tick/` and `/tick/i` are the literal
- * spelling, a leading `/` closed by the first unescaped `/`, the rest its flags (issue #16: the
+ * spelling, a leading `/` closed by the first unescaped `/`, the rest its flags (the
  * delimiters are never part of the regex). A pattern that merely starts with a slash and has no
  * closing one (`/api`) is a bare pattern. An escaped slash inside the literal (`\/`) stays as
- * written: it is the source's own escape.
+ * written: it is the source's own escape. The scanner does not track character classes: a `/`
+ * inside one closes the literal too, so `/a[/]b/` is refused (read as the source `a[` carrying
+ * the flags `]b/`) — write `\/` there (`/a[\/]b/`).
  */
 export function parseNotifyOn(pattern: string): { source: string; flags: string } {
 	if (!pattern.startsWith("/")) return { source: pattern, flags: "" };
@@ -146,11 +166,13 @@ function closingSlash(pattern: string): number {
 /**
  * `notifyOn` as a JavaScript regular expression: `tick`, `/tick/` and `/tick/i` compile to the
  * same source (the last with flag `i`). An invalid pattern throws `InvalidNotifyOn` — the tools
- * turn it into an error result before starting anything.
+ * turn it into an error result before starting anything. An empty source is no filter: `//` and
+ * `//i` resolve like the empty string, not to a regex that matches everything.
  */
 export function compileNotifyOn(pattern: string | undefined): RegExp | undefined {
 	if (pattern === undefined) return undefined;
 	const { source, flags } = parseNotifyOn(pattern);
+	if (source === "") return undefined;
 	try {
 		return flags === "" ? new RegExp(source) : new RegExp(source, flags);
 	} catch (err) {
