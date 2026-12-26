@@ -15,7 +15,7 @@ import {
 	truncateLine,
 	type NoticeView,
 } from "../src/notice.ts";
-import { MAX_EVENTS_PER_NOTICE, MAX_LINE_LENGTH } from "../src/policy.ts";
+import { MAX_EVENTS_PER_NOTICE, MAX_LINE_LENGTH, resolveWatchPolicy } from "../src/policy.ts";
 import { logPaths } from "../src/paths.ts";
 import { formatAttachResult, formatStarted, formatStopped } from "../src/results.ts";
 
@@ -180,6 +180,9 @@ test("tool result text: monitor started (id, logs, expiry), attached (policy, no
 		"Monitor started (task mon-1, command, watch ends in 60s unless the job exits first — the job itself keeps running). Logs: /logs/mon-1.stdout.log (stderr: /logs/mon-1.stderr.log). " +
 		"You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply.",
 	);
+	const emptyPattern = formatStarted({ id: "mon-2", description: "d", kind: "command", policy: resolveWatchPolicy({ notifyOn: "" }), logs: logPaths("/logs", "mon-2") });
+	assert.equal(emptyPattern, "Monitor started (task mon-2, command, watch ends in 600s unless the job exits first — the job itself keeps running). Logs: /logs/mon-2.stdout.log (stderr: /logs/mon-2.stderr.log). " +
+		"You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply.", "notifyOn \"\" is no filter: no `Only lines matching /(?:)/` sentence");
 	const persistent = formatStarted({ id: "mon-2", description: "d", kind: "websocket", policy: { timeoutMs: 0, persistent: true, notifyOn: undefined, untilExit: false, stallMs: 0 }, logs: undefined });
 	assert.ok(persistent.startsWith("Monitor started (task mon-2, websocket, persistent — runs until monitor_stop or session end). "), persistent);
 

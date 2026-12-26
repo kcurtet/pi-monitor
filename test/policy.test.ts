@@ -60,3 +60,11 @@ test("AC (a) error: an invalid notifyOn is rejected with a plain Error naming th
 		assert.throws(() => resolveWatchPolicy({ notifyOn: bad }), (err: unknown) => err instanceof Error && /^notifyOn must be a valid JavaScript regular expression/.test(err.message), `notifyOn ${JSON.stringify(bad)}`);
 	}
 });
+
+test("notifyOn \"\" is no filter: an empty pattern resolves to undefined (no RegExp, no sentence, no details field) — not a regex that matches everything", () => {
+	const policy = resolveWatchPolicy({ notifyOn: "" });
+	assert.equal(policy.notifyOn, undefined, "the empty pattern is absent");
+	assert.equal(isEventLine(policy, "anything"), true);
+	assert.deepEqual(policy, plain(DEFAULT_TIMEOUT_MS), "the same resolved policy as with no parameter at all");
+	assert.equal(resolveWatchPolicy({ notifyOn: " " }).notifyOn?.source, " ", "a whitespace pattern is a pattern (it matches lines with a space)");
+});

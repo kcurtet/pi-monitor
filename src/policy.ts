@@ -65,12 +65,13 @@ export function resolveWatchPolicy(params: WatchPolicyParams, defaults: PolicyDe
 
 /**
  * The quiet part: `notifyOn` as a real RegExp (an invalid pattern throws —
- * the tools refuse it before starting anything), `untilExit` only when true,
- * `stallMs` only when positive.
+ * the tools refuse it before starting anything; the empty string is no
+ * filter at all, not a regex that matches everything), `untilExit` only when
+ * true, `stallMs` only when positive.
  */
 export function resolveQuietPolicy(params: QuietPolicyParams): QuietPolicy {
 	return {
-		notifyOn: compileNotifyOn(params.notifyOn),
+		notifyOn: params.notifyOn === "" ? undefined : compileNotifyOn(params.notifyOn),
 		untilExit: params.untilExit === true,
 		stallMs: params.stallMs !== undefined && params.stallMs > 0 ? params.stallMs : 0,
 	};
