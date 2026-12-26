@@ -1,13 +1,16 @@
 /**
- * The running watches (by id) and the text `/monitors` and `monitor_list` show.
- * Pure: the map plus formatting; the glue owns one instance.
+ * The text `/monitors` and `monitor_list` show (pure): the session's jobs —
+ * running first, each with the status of its watch — plus the WebSocket
+ * watches, which have no job. The `WatchRegistry` map is what the runtime
+ * keeps its attached watches in.
  */
 
+import type { JobRecord, WatchStatus } from "./jobs.ts";
 import type { WatchCore } from "./watch-core.ts";
 
 export const NO_MONITORS_TEXT = "No running monitors.";
 
-/** A record with a `core` (the glue adds its bash/ws handles next to it). */
+/** A record with a `core` (the runtime adds its bash/ws handles next to it). */
 export interface WatchLike {
 	core: WatchCore;
 }
@@ -40,24 +43,62 @@ export class WatchRegistry<W extends WatchLike> {
 	}
 }
 
-/** One line per watch for `/monitors` (shown via `ctx.ui.notify`). */
+const seconds = (ms: number) => Math.max(0, Math.round(ms / 1000));
+
+/** `running 12s` · `exit 0 after 3s` · `signal SIGKILL after 9s` · `killed after 10s`. */
+export function formatJobState(job: JobRecord, now = Date.now()): string {
+	if (job.state === "running") return `running ${seconds(now - job.startedAt)}s`;
+	const after = `after ${seconds((job.endedAt ?? now) - job.startedAt)}s`;
+	if (job.state === "killed") return `killed ${after}`;
+	if (job.exit?.signal) return `signal ${job.exit.signal} ${after}`;
+	return `exit ${job.exit?.code ?? "unknown"} ${after}`;
+}
+
+/** `attached` · `ended(deadline)`. */
+export function formatWatchStatus(watch: WatchStatus): string {
+	return watch.status === "attached" ? "attached" : `ended(${watch.reason})`;
+}
+
+/** One job line for `monitor_list` and `/monitors`. */
+export function formatJobLine(job: JobRecord, now = Date.now()): string {
+	return `- ${job.id} [bash] ${job.description} — ${formatJobState(job, now)}, watch ${formatWatchStatus(job.watch)}`;
+}
+
+/** One ws watch line (no job behind it: events and runtime, as in v0.1). */
+export function formatWsLine(watch: WatchCore, now = Date.now()): string {
+	return formatMonitorsLine(watch, now);
+}
+
+/** One line per watch core for `/monitors` (v0.1 form, kept for ws watches). */
 export function formatMonitorsLine(watch: WatchCore, now = Date.now()): string {
 	return `${watch.id} [${watch.kind}] ${watch.description} — ${watch.events.eventCount} events, ${Math.round((now - watch.startedAt) / 1000)}s`;
 }
 
 /** The `monitor_list` text: the bullet list, or the no-monitors message. */
-export function formatMonitorList(watches: WatchCore[], now = Date.now()): string {
-	if (watches.length === 0) return NO_MONITORS_TEXT;
-	return watches.map((w) => `- ${w.id} [${w.kind}] ${w.description} — ${w.events.eventCount} events, running ${Math.round((now - w.startedAt) / 1000)}s`).join("\n");
+export function formatMonitorList(jobs: JobRecord[], wsWatches: WatchCore[], now = Date.now()): string {
+	if (jobs.length === 0 && wsWatches.length === 0) return NO_MONITORS_TEXT;
+	return [...jobs.map((job) => formatJobLine(job, now)), ...wsWatches.map((w) => formatWsLine(w, now))].join("\n");
 }
 
-/** The `details.watches` payload of `monitor_list`. */
-export function monitorListDetails(watches: WatchCore[], now = Date.now()) {
-	return watches.map((w) => ({
-		taskId: w.id,
-		description: w.description,
-		kind: w.kind,
-		secondsRunning: Math.round((now - w.startedAt) / 1000),
-		events: w.events.eventCount,
-	}));
+/** The `details` payload of `monitor_list`. */
+export function monitorListDetails(jobs: JobRecord[], wsWatches: WatchCore[], now = Date.now()) {
+	return {
+		jobs: jobs.map((job) => ({
+			taskId: job.id,
+			description: job.description,
+			kind: "bash",
+			state: job.state,
+			exit: job.exit ?? null,
+			secondsRunning: job.state === "running" ? seconds(now - job.startedAt) : seconds((job.endedAt ?? now) - job.startedAt),
+			watch: formatWatchStatus(job.watch),
+			logs: job.logs,
+		})),
+		watches: wsWatches.map((w) => ({
+			taskId: w.id,
+			description: w.description,
+			kind: "ws",
+			secondsRunning: seconds(now - w.startedAt),
+			events: w.events.eventCount,
+		})),
+	};
 }

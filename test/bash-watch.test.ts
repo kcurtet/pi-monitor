@@ -150,15 +150,13 @@ test("AC (e): a stopped watch is gone from the list and its process group is gon
 	const h = start("sleep 600");
 	await sleep(150);
 	assert.equal(h.registry.get("mon-1"), h.watch, "listed while running");
-	const listed = h.registry.list().map((w) => w.core);
-	assert.equal(formatMonitorList(listed), "- mon-1 [bash] desc — 0 events, running 0s");
 	assert.match(formatMonitorsLine(h.watch.core), /^mon-1 \[bash\] desc — 0 events, \d+s$/);
 
 	h.watch.stop(); // what monitor_stop does
 	h.watch.core.finalize("stopped");
 
 	assert.equal(h.registry.get("mon-1"), undefined);
-	assert.equal(formatMonitorList(h.registry.list().map((w) => w.core)), "No running monitors.");
+	assert.equal(formatMonitorList([], h.registry.list().map((w) => w.core)), "No running monitors.");
 	await waitFor(() => (groupAlive(h.watch.pgid) ? undefined : true), "the group to be gone", 2_000);
 	assert.throws(() => process.kill(-h.watch.pgid, 0), { code: "ESRCH" });
 	assert.equal(h.notices.length, 0, "a stop with no events sends no notice (v0.1 behaviour)");
