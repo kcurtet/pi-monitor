@@ -23,7 +23,20 @@ import type { BashWatch } from "../src/bash-watch.ts";
  */
 const pgids: number[] = [];
 const dirs: string[] = [];
+/** Every runtime this file built: the teardown shuts them down before the kills and the removals, so a test that dies on an assertion before stopping its jobs leaves no runtime to write `jobs.json` back into a directory that was just removed. */
+const runtimes: MonitorRuntime[] = [];
+const track = (rt: MonitorRuntime) => {
+	runtimes.push(rt);
+	return rt;
+};
 after(() => {
+	for (const rt of runtimes) {
+		try {
+			rt.shutdown();
+		} catch {
+			// a teardown never throws
+		}
+	}
 	for (const pgid of pgids) {
 		if (pgid <= 0) continue;
 		try {
@@ -67,13 +80,13 @@ function harness(overrides: Partial<MonitorRuntimeOptions> = {}): Harness {
 	const dir = mkdtempSync(join(tmpdir(), "pi-monitor-rt-"));
 	dirs.push(dir);
 	const notices: Recorded[] = [];
-	const rt = new MonitorRuntime({
+	const rt = track(new MonitorRuntime({
 		deliver: (notice) => notices.push({ ...notice, text: renderNotice(notice.watch, notice.lines, notice.isFinal, notice.reason, { question: notice.question }) }),
 		logDirectory: dir,
 		pollMs: 25,
 		flushMs: 80,
 		...overrides,
-	});
+	}));
 	return {
 		rt,
 		notices,
