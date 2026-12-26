@@ -1,0 +1,268 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { register } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { after } from "node:test";
+import type { ExtensionAPI, ExtensionContext, SessionShutdownEvent, SessionStartEvent } from "@earendil-works/pi-coding-agent";
+
+import { groupAlive } from "../src/job.ts";
+import { parse, REGISTRY_FILE_NAME, type RegistryFile } from "../src/registry-file.ts";
+import { waitFor } from "./helpers.ts";
+
+/**
+ * One runtime per AgentSession (issue #13). pi evaluates an extension module
+ * once per process and calls its factory once per `AgentSession`: `/new`,
+ * `/resume` and `/fork` shut the current session down (`session_shutdown`)
+ * and start a new one (`session_start`) without re-evaluating the module.
+ * The glue is driven here the way pi drives it — the default export called
+ * twice on the same module, the second call after the first session's
+ * `session_shutdown`, each call with its own fake `ExtensionAPI` — with
+ * real processes and a real registry file in a temp dir.
+ *
+ * The glue exposes no seams of its own, so two things are arranged here
+ * instead of injected: the log directory is pi's own variable
+ * `PI_CODING_AGENT_DIR` (set before the glue is imported — an unfixed glue
+ * builds its runtime at module scope, and nothing here may reach `~/.pi`),
+ * and the job TTL (1 min at the least) is a real `setTimeout` of the glue's
+ * runtime, fired at once through the test runner's mock timers in a window
+ * that contains nothing but the `monitor` call and one tick. `typebox` is
+ * resolved from pi's install by `./pi-packages.ts` (pi's own loader does it
+ * at run time; a plain `node` finds no `node_modules` in this checkout).
+ */
+
+/** One temp directory per test, each used as pi's agent dir (`PI_CODING_AGENT_DIR`): the registry and the logs land under it, never under `~/.pi`. */
+const agentDirs = [mkdtempSync(join(tmpdir(), "pi-monitor-glue-"))];
+process.env.PI_CODING_AGENT_DIR = agentDirs[0]; // a guard for anything that constructs a runtime before a test chose its own
+let registryFile = "";
+/** A new agent dir for the test to come: the env pi's own `logDirectory()` reads, and where this test reads the registry. */
+function freshAgentDir(): string {
+	const dir = mkdtempSync(join(tmpdir(), "pi-monitor-glue-"));
+	agentDirs.push(dir);
+	process.env.PI_CODING_AGENT_DIR = dir;
+	registryFile = join(dir, "pi-monitor", REGISTRY_FILE_NAME);
+	return dir;
+}
+
+/** Every process group started here (by pgid, never by name), killed in the `after` below. */
+const pgids: number[] = [];
+after(() => {
+	for (const pgid of pgids) {
+		if (pgid <= 0) continue;
+		try {
+			process.kill(-pgid, "SIGKILL");
+		} catch {
+			// already gone
+		}
+	}
+	for (const dir of agentDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+await register(new URL("./pi-packages.ts", import.meta.url));
+
+let evaluations = 0;
+/** The glue as one pi process sees it: a fresh evaluation of the module per test (pi re-evaluates it only on `/reload`), over its own agent dir. */
+async function loadGlue(): Promise<typeof import("../index.ts").default> {
+	freshAgentDir();
+	const { default: factory } = await import(`../index.ts?glue-test=${++evaluations}`);
+	return factory;
+}
+
+const onDisk = (): RegistryFile | undefined => parse(readFileSync(registryFile, "utf8"));
+const jobOnDisk = (id: string) => onDisk()?.jobs.find((job) => job.id === id);
+const idsOnDisk = () => (onDisk()?.jobs ?? []).map((job) => job.id).join(", ");
+
+/** One message the glue sent, with the options it sent it under. */
+interface Sent {
+	message: { customType: string; content: unknown; display: boolean; details?: Record<string, unknown> };
+	triggerTurn: boolean | undefined;
+}
+
+/** What the test needs of a tool the glue registered. */
+interface ToolLike {
+	execute: (...args: unknown[]) => Promise<{ content: unknown; details: unknown }>;
+}
+
+/** A fake `ExtensionAPI` with pi's TUI context: what the glue registers, and everything it sends, sets or notifies. */
+interface FakeSession {
+	api: ExtensionAPI;
+	ctx: ExtensionContext;
+	tools: Map<string, ToolLike>;
+	handlers: Map<string, ((event: unknown, ctx: unknown) => unknown)[]>;
+	messages: Sent[];
+	/** Every `ctx.ui.setStatus` call, in order: the key and the text (undefined = cleared). */
+	statuses: { key: string; text: string | undefined }[];
+	notifications: { text: string; type: string | undefined }[];
+	start(event: SessionStartEvent): Promise<void>;
+	shutdown(event?: SessionShutdownEvent): Promise<void>;
+	call(tool: string, params?: Record<string, unknown>): Promise<{ text: string; details: Record<string, unknown> }>;
+}
+
+function fakeSession(): FakeSession {
+	const tools = new Map<string, ToolLike>();
+	const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
+	const messages: Sent[] = [];
+	const statuses: FakeSession["statuses"] = [];
+	const notifications: FakeSession["notifications"] = [];
+	const ctx = {
+		hasUI: true,
+		mode: "tui",
+		ui: {
+			setStatus(key: string, text: string | undefined) {
+				statuses.push({ key, text });
+			},
+			notify(text: string, type?: string) {
+				notifications.push({ text, type });
+			},
+			theme: { fg: (tone: string, text: string) => `<${tone}>${text}</>` },
+		},
+	} as unknown as ExtensionContext;
+	const api = {
+		registerTool: (tool: { name: string; execute: ToolLike["execute"] }) => {
+			tools.set(tool.name, { execute: tool.execute });
+		},
+		registerCommand: () => {},
+		on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => {
+			handlers.set(event, [...(handlers.get(event) ?? []), handler]);
+			return () => {};
+		},
+		sendMessage: (message: Sent["message"], options?: { triggerTurn?: boolean }) => {
+			messages.push({ message, triggerTurn: options?.triggerTurn });
+		},
+	} as unknown as ExtensionAPI;
+	const fire = async (event: string, payload: unknown): Promise<void> => {
+		for (const handler of handlers.get(event) ?? []) await handler(payload, ctx);
+	};
+	let calls = 0;
+	return {
+		api,
+		ctx,
+		tools,
+		handlers,
+		messages,
+		statuses,
+		notifications,
+		start: (event) => fire("session_start", event),
+		shutdown: (event = { type: "session_shutdown", reason: "new" }) => fire("session_shutdown", event),
+		call: async (name, params = {}) => {
+			const result = await tools.get(name)!.execute(`call-${++calls}`, params, undefined, undefined, ctx);
+			const text = (result.content as { text: string }[]).map((part) => part.text).join("\n");
+			return { text, details: result.details as Record<string, unknown> };
+		},
+	};
+}
+
+/** The pgid of a job as the glue reports it (`monitor_list` details) — the only handle the test has on a process the glue started. */
+async function pgidOf(session: FakeSession, id: string): Promise<number> {
+	const list = await session.call("monitor_list");
+	const job = (list.details.jobs as { taskId: string; pgid: number }[]).find((entry) => entry.taskId === id);
+	const pgid = job?.pgid ?? 0;
+	if (pgid > 0) pgids.push(pgid);
+	return pgid;
+}
+
+const gone = (pgid: number) => waitFor(() => (groupAlive(pgid) ? undefined : true), `group ${pgid} to be gone`, 6_000);
+
+/**
+ * Session A (startup) starts a job and is shut down by `/new`; session B is
+ * the new session: the factory runs again on the same module. Returns both,
+ * with the glue's registrations of each.
+ */
+async function newSession(monitorExtension: Awaited<ReturnType<typeof loadGlue>>): Promise<{ a: FakeSession; b: FakeSession; first: string }> {
+	const a = fakeSession();
+	let b: FakeSession | undefined;
+	try {
+		monitorExtension(a.api);
+		await a.start({ type: "session_start", reason: "startup" });
+		const first = (await a.call("monitor", { command: "sleep 1", description: "before new", persistent: true })).details.taskId as string;
+		assert.equal(jobOnDisk(first)?.state, "running", "session A is live: its job reaches the registry");
+		await a.shutdown({ type: "session_shutdown", reason: "new" });
+		assert.deepEqual(jobOnDisk(first)?.watch, { status: "ended", reason: "detached" }, "the shutdown detached the watch and killed nothing");
+
+		b = fakeSession();
+		monitorExtension(b.api); // what pi does on /new: the same module, a new ExtensionAPI
+		await b.start({ type: "session_start", reason: "new" });
+		return { a, b, first };
+	} catch (error) {
+		// A failed setup cleans up after itself: the tests' shutdown of their sessions starts only once the sessions exist.
+		await a.shutdown();
+		await b?.shutdown();
+		throw error;
+	}
+}
+
+test("after /new the new session's runtime is live: a job started there reaches jobs.json (running, then exited with code 0), and its footer line and notices go to that session", { timeout: 20_000 }, async () => {
+	const { a, b, first } = await newSession(await loadGlue());
+	try {
+		const detached = b.messages.filter((sent) => sent.message.customType === "monitor-detached");
+		assert.equal(detached.length, 1, "session B's session_start reconciles and announces session A's job");
+		assert.equal(detached[0].triggerTurn, false, "without starting a turn");
+		assert.match(String(detached[0].message.content), /mon-1 before new/, "the job of session A is what it announces");
+
+		const started = await b.call("monitor", { command: "sleep 1", description: "after new" });
+		const id = started.details.taskId as string;
+		assert.notEqual(id, first, "a new id, above the registry's");
+		assert.equal(jobOnDisk(id)?.state, "running", `the registry lists the job the new session started (${id}) — jobs.json has: ${idsOnDisk()}`);
+		await pgidOf(b, id);
+		assert.ok(b.statuses.some((status) => status.text?.includes(`${id} after new`)), `the footer line of session B shows it: ${JSON.stringify(b.statuses.at(-1))}`);
+
+		const exitNotice = () => b.messages.find((sent) => sent.message.customType === "monitor-event" && (sent.message.details as { taskId?: string; isFinal?: boolean } | undefined)?.taskId === id && (sent.message.details as { isFinal?: boolean })?.isFinal === true);
+		await waitFor(exitNotice, "the exit notice in session B");
+		const record = jobOnDisk(id);
+		assert.equal(record?.state, "exited", `exited on disk — jobs.json has: ${idsOnDisk()}`);
+		assert.deepEqual(record.exit, { code: 0, signal: null });
+		assert.equal(exitNotice()!.triggerTurn, true, "the exit notice triggers a turn, in session B");
+		await waitFor(() => (b.statuses.at(-1)?.text?.includes(`${id} after new exit 0`) ? true : undefined), "the footer of session B to show the outcome");
+		assert.ok(b.statuses.every((status) => status.key === "pi-monitor"), "one status key");
+		assert.equal(a.messages.length, 0, "nothing of session B reaches session A: its job printed nothing and its watch ended at the shutdown");
+		assert.equal(a.statuses.at(-1)?.text, undefined, "and nothing sets session A's footer again after its shutdown cleared it");
+	} finally {
+		await b.shutdown();
+		await a.shutdown();
+	}
+});
+
+test("after /new the TTL timer is armed by the new session: a job started there with a TTL is killed at it and recorded killed(ttl) on disk", { timeout: 20_000 }, async (t) => {
+	const { a, b } = await newSession(await loadGlue());
+	try {
+		// The TTL timer is the runtime's own `setTimeout` (60 s at the least): the mock window holds the `monitor` call and one tick, nothing else runs in between.
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		let started: { text: string; details: Record<string, unknown> };
+		try {
+			started = await b.call("monitor", { command: "sleep 30", description: "ttl after new", persistent: true, ttl_ms: 60_000 });
+			t.mock.timers.tick(60_000);
+		} finally {
+			t.mock.timers.reset();
+		}
+		const id = started.details.taskId as string;
+		assert.match(started.text, /The job itself is killed after 1m 00s \(its TTL, ttl_ms\)\./);
+		const record = jobOnDisk(id);
+		assert.equal(record?.state, "killed", `killed(ttl) on disk — jobs.json has: ${idsOnDisk()}`);
+		assert.equal(record.killReason, "ttl");
+		await gone(await pgidOf(b, id));
+		const final = b.messages.find((sent) => sent.message.customType === "monitor-event" && (sent.message.details as { taskId?: string; isFinal?: boolean })?.taskId === id && (sent.message.details as { isFinal?: boolean })?.isFinal === true);
+		assert.equal((final?.message.details as { reason?: string } | undefined)?.reason, "killed(ttl)", "the watch of session B hears why the job died");
+	} finally {
+		await b.call("monitor_stop", { taskId: "all" }).catch(() => {}); // a leftover of a red run: by pgid, through the runtime
+		await b.shutdown();
+		await a.shutdown();
+	}
+});
+
+test("README: /new, /resume and /fork are documented as session switches — the jobs stay and the new session works as on startup", () => {
+	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+	const section = readme.slice(readme.indexOf("## What happens across restarts"), readme.indexOf("## Development"));
+	assert.match(section, /`\/new`, `\/resume` and `\/fork` switch sessions — the jobs stay, and the extension starts afresh\./);
+	assert.match(section, /new runtime of the extension, exactly as a restart would: its `session_start` reconciles the registry/);
+	assert.match(section, /a job you start after the switch is recorded in `jobs\.json` like any other \(running, then `exited` or `killed\(ttl\)`; its TTL timer is armed\)/);
+	assert.match(section, /nothing of it is delivered to the new session/);
+});
+
+test("glue source: no module-scope `pi` — each factory call builds its runtime with a deliver that closes over its own session's `pi`", () => {
+	// A module-scope `pi` that the factory reassigns lets a runtime deliver into whichever session ran the factory last;
+	// a shut-down runtime delivers nothing, so only the source can pin that the old one never *could* reach the new session.
+	const glue = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
+	assert.doesNotMatch(glue, /^let pi\b/m, "no module-scope `let pi` for the factory to reassign");
+	assert.doesNotMatch(glue, /^const pi\b/m, "no module-scope `const pi`");
+	assert.match(glue, /export default function monitorExtension\(pi: ExtensionAPI\) \{[\s\S]*?new MonitorRuntime\(\{ deliver: \(notice\) => notify\(pi, notice\)/, "the runtime's deliver closes over the factory's own parameter");
+});

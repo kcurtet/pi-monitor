@@ -28,6 +28,14 @@
  * command, the footer status line, the session hooks, notice delivery). Everything else lives in ./src
  * as Node-only modules covered by `node --test` with real processes; the
  * operations behind the tools are in ./src/runtime.ts.
+ *
+ * One runtime per AgentSession: pi evaluates this module once per process
+ * (again on `/reload`) and calls the factory below once per `AgentSession`.
+ * `/new`, `/resume` and `/fork` shut the current session down
+ * (`session_shutdown`) and start a new one (`session_start`) without
+ * re-evaluating the module, so everything session-scoped — the runtime, the
+ * footer controller, the `pi` every notice goes to — is created inside the
+ * factory, per call, and shut down with its session (issue #13).
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -46,12 +54,8 @@ import type { Notice } from "./src/watch-core.ts";
 /** The one key the footer status line is set under (every extension shares the footer's status line). */
 const STATUS_KEY = "pi-monitor";
 
-let pi: ExtensionAPI;
-let footer: FooterController | undefined;
-const runtime = new MonitorRuntime({ deliver: notify, onJobsChanged: () => footer?.refresh() });
-
-/** Format and deliver a notification to the agent (triggers a turn when idle). */
-function notify(notice: Notice): void {
+/** Format and deliver a notification to the agent of `pi` (triggers a turn when idle). */
+function notify(pi: ExtensionAPI, notice: Notice): void {
 	const { watch, lines, isFinal, reason, question, silentMs } = notice;
 	const content = renderNotice(watch, lines, isFinal, reason, { question, silentMs });
 	pi.sendMessage(
@@ -117,8 +121,23 @@ const MonitorStopParams = Type.Object(
 	{ $id: "MonitorStopParams" },
 );
 
-export default function monitorExtension(api: ExtensionAPI) {
-	pi = api;
+/**
+ * The extension factory: pi calls it once per `AgentSession`, with that
+ * session's `ExtensionAPI`. Everything here belongs to that one session: the
+ * runtime (the jobs and watches started in it, the registry saves it makes),
+ * the footer controller and the `pi` every notice goes to. The previous
+ * session — `/new`, `/resume`, `/fork`, `/reload` — ran its own factory call
+ * and its `session_shutdown` shut its own runtime down, so nothing of it
+ * survives into this one: a shut-down runtime records and saves nothing, and
+ * its watches are all ended (`runtime.shutdown()`), so it delivers nothing
+ * either — and its `deliver` closes over *its* session's `pi`, never this one
+ * (issue #13: a runtime kept at module scope stayed shut down for every
+ * session after the first switch, and jobs started in them never reached the
+ * registry).
+ */
+export default function monitorExtension(pi: ExtensionAPI) {
+	let footer: FooterController | undefined;
+	const runtime = new MonitorRuntime({ deliver: (notice) => notify(pi, notice), onJobsChanged: () => footer?.refresh() });
 
 	pi.registerTool({
 		name: "monitor",
@@ -204,6 +223,8 @@ export default function monitorExtension(api: ExtensionAPI) {
 		footer.start(); // no jobs → nothing set, no timer (AC a)
 	});
 
+	// This session's runtime goes with it: watches detached, TTL timers cancelled, nothing killed; the next
+	// session's factory call builds a fresh one, which reconciles at its own session_start.
 	pi.on("session_shutdown", async () => {
 		footer?.stop();
 		footer = undefined;
