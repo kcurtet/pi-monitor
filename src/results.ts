@@ -1,13 +1,51 @@
 /**
- * The text of the tool results (pure): what `monitor`, `monitor_attach` and
- * `monitor_stop` answer. The runtime fills in the values; these functions
- * only build the strings.
+ * The text the model reads from the tools (pure): what `monitor`,
+ * `monitor_attach` and `monitor_stop` answer, plus the descriptions and prompt
+ * guidelines the glue registers — kept here so `node --test` can read them
+ * without loading pi. The runtime fills in the values; these functions and
+ * constants only build the strings.
  */
 
-import type { WatchPolicy } from "./policy.ts";
+import { questionText } from "./blocked.ts";
+import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, type WatchPolicy } from "./policy.ts";
 import type { LogPaths } from "./paths.ts";
 
 const seconds = (ms: number) => Math.max(0, Math.round(ms / 1000));
+
+const MINUTES = DEFAULT_TIMEOUT_MS / 60000;
+const HOURS = MAX_TIMEOUT_MS / 3_600_000;
+
+/** What a blocked job asks of the agent, in short (the notice carries the full instruction). */
+const BLOCKED_SHORT = "Ask the user in chat; do not kill or re-run the job before the answer; once it arrives, monitor_stop it and re-run it with the answer, or have the user run the step.";
+
+/** The `monitor` tool description (`index.ts` registers it verbatim). */
+export const MONITOR_DESCRIPTION =
+	"Start a background job and watch its output as live notifications. Provide a shell `command` (each stdout line is an event; the job's exit ends the watch) or a `ws` WebSocket (each text frame is an event; close ends the watch) — exactly one of the two. " +
+	"Use for: log tails (`tail -f`), watching a build/test run, polling until a condition (`until <check>; do sleep 2; done`), waiting for CI (`gh run watch`). " +
+	"Returns immediately with a taskId and the log paths; do NOT sleep or poll afterwards — you will be notified with the events, and they may arrive while you are waiting for the user. " +
+	`The watch ends after ${MINUTES} minutes (timeout_ms, max ${HOURS} h) or at the job's exit; the job itself keeps running — monitor_attach watches it again, monitor_stop kills it. Use persistent for a watch without a deadline. ` +
+	"The job's stdin is closed: a command that needs a human decision cannot ask. Prefer non-interactive flags (`--yes`, `--force`, `DEBIAN_FRONTEND=noninteractive`) or ask the user to run the step. " +
+	"A wrapper that must wait for a person prints a line `::monitor-blocked:: <question>` and keeps running (it never exits on it): the job is reported `Blocked: <question>`, you ask the user in chat, and the job is left running until the answer (then monitor_stop it and re-run it with the answer, or the user runs the step). " +
+	"Secrets never travel through chat: never put a password or token in a command, a reply or an answer.";
+
+/** The `monitor` tool's prompt guidelines (`<rules>` bullets; each names the tool it refers to). */
+export const MONITOR_GUIDELINES = [
+	"Do not sleep between commands that can run immediately — just run them.",
+	"To wait for a condition, use monitor with an until-loop (e.g. `until <check>; do sleep 2; done`) instead of sleeping: you get a notification when the loop exits.",
+	"For one-shot 'wait until done', prefer starting the command with monitor anyway and reacting to its exit notification.",
+	"Do not re-check a monitor: notifications arrive by themselves.",
+	"When a watch ends at its deadline the job is still running: use monitor_attach to keep receiving its output, or monitor_stop it once it is no longer needed — never start the command again for that.",
+	"A command that needs a human decision cannot ask — its stdin is closed. Give such a wrapper non-interactive flags (`--yes`, `--force`, `DEBIAN_FRONTEND=noninteractive`), or ask the user to run the step instead of starting monitor.",
+	"A wrapper that must wait for a person prints `::monitor-blocked:: <question>` and keeps running (it never exits on it). When a monitor job reports `Blocked: <question>`, ask the user in chat and wait: do not kill or re-run the job before the answer; once it arrives, monitor_stop the job and re-run it with the answer, or have the user run the step.",
+	"Secrets never travel through chat or the model: never answer a blocked job, or write a command for monitor, with a password or token in it.",
+];
+
+/** The `monitor_attach` tool description. */
+export const MONITOR_ATTACH_DESCRIPTION =
+	"Watch again a job started with monitor in this session (same taskId): its new output from now on is delivered as events (nothing is replayed — the log files hold the earlier output), one notice when it exits, and the watch ends at its deadline like a fresh one. " +
+	"With neither timeout_ms nor persistent it restores the job's last watch policy. " +
+	"A job that is blocked (it printed `::monitor-blocked:: <question>` and is waiting for a person) is reported as such in the result, with its question. " +
+	"A job that already ended is answered with its exit info and the last lines of its logs, and no watch is created; a job with an active watch cannot get a second one.";
 
 /** `…watch ends in 60s unless the job exits first — the job itself keeps running` / `…persistent — …`. */
 export function formatWatchExpiry(policy: WatchPolicy, noun: "job" | "source" = "job"): string {
@@ -15,8 +53,7 @@ export function formatWatchExpiry(policy: WatchPolicy, noun: "job" | "source" = 
 	return `watch ends in ${seconds(policy.timeoutMs)}s unless the ${noun} exits first — the job itself keeps running`;
 }
 
-export function formatStarted(view: { id: string; description: string; kind: "command" | "websocket"; policy: WatchPolicy; logs: LogPaths | undefined }): string {
-	const expiry = view.policy.persistent ? formatWatchExpiry(view.policy) : formatWatchExpiry(view.policy, view.kind === "command" ? "job" : "source");
+export function formatStarted(view: { id: string; description: string; kind: "command" | "websocket"; policy: WatchPolicy; logs: LogPaths | undefined }): string {	const expiry = view.policy.persistent ? formatWatchExpiry(view.policy) : formatWatchExpiry(view.policy, view.kind === "command" ? "job" : "source");
 	const logs = view.logs ? ` Logs: ${view.logs.stdout} (stderr: ${view.logs.stderr}).` : "";
 	return (
 		`Monitor started (task ${view.id}, ${view.kind}, ${expiry}).${logs} ` +
@@ -28,10 +65,12 @@ function cap(text: string): string {
 	return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-export function formatAttachResult(view: { id: string; description: string; policy: WatchPolicy; runningMs: number }): string {
+/** `monitor_attach` on a running job; `blocked` (the marker's question) adds that the job is blocked, with the instruction in short. */
+export function formatAttachResult(view: { id: string; description: string; policy: WatchPolicy; runningMs: number; blocked?: string }): string {
+	const blocked = view.blocked === undefined ? "" : ` The job is blocked: ${questionText(view.blocked)}. ${BLOCKED_SHORT}`;
 	return (
 		`Attached to job ${view.id} (${view.description}, running ${seconds(view.runningMs)}s): its new output from now on is delivered as events (nothing is replayed — read the log files for earlier output), then one notice when it exits. ` +
-		`${cap(formatWatchExpiry(view.policy))}. Keep working — do not poll or sleep.`
+		`${cap(formatWatchExpiry(view.policy))}. Keep working — do not poll or sleep.${blocked}`
 	);
 }
 

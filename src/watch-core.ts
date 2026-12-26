@@ -16,8 +16,10 @@ export interface Notice {
 	/** The lines this notice carries. */
 	lines: string[];
 	isFinal: boolean;
-	/** `exited …` / `deadline` / `error` / `socket closed` … */
+	/** `exited …` / `deadline` / `error` / `socket closed` …; `blocked` for the blocked notice (not final). */
 	reason: string | undefined;
+	/** The marker's question (`blocked` notices). */
+	question?: string;
 }
 
 export interface WatchCoreOptions {

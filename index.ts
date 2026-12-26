@@ -23,6 +23,7 @@ import { Type } from "typebox";
 import { renderNotice } from "./src/notice.ts";
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS } from "./src/policy.ts";
 import { NO_MONITORS_TEXT } from "./src/registry.ts";
+import { MONITOR_ATTACH_DESCRIPTION, MONITOR_DESCRIPTION, MONITOR_GUIDELINES } from "./src/results.ts";
 import { MonitorRuntime } from "./src/runtime.ts";
 import type { OpResult } from "./src/runtime.ts";
 import type { Notice } from "./src/watch-core.ts";
@@ -32,14 +33,14 @@ const runtime = new MonitorRuntime({ deliver: notify });
 
 /** Format and deliver a notification to the agent (triggers a turn when idle). */
 function notify(notice: Notice): void {
-	const { watch, lines, isFinal, reason } = notice;
-	const content = renderNotice(watch, lines, isFinal, reason);
+	const { watch, lines, isFinal, reason, question } = notice;
+	const content = renderNotice(watch, lines, isFinal, reason, { question });
 	pi.sendMessage(
 		{
 			customType: "monitor-event",
 			content,
 			display: true,
-			details: { taskId: watch.id, description: watch.description, isFinal, reason: reason ?? null },
+			details: { taskId: watch.id, description: watch.description, isFinal, reason: reason ?? null, ...(question !== undefined ? { question } : {}) },
 		},
 		{ triggerTurn: true },
 	);
@@ -91,19 +92,9 @@ export default function monitorExtension(api: ExtensionAPI) {
 	pi.registerTool({
 		name: "monitor",
 		label: "Monitor",
-		description:
-			"Start a background job and watch its output as live notifications. Provide a shell `command` (each stdout line is an event; the job's exit ends the watch) or a `ws` WebSocket (each text frame is an event; close ends the watch) — exactly one of the two. " +
-			"Use for: log tails (`tail -f`), watching a build/test run, polling until a condition (`until <check>; do sleep 2; done`), waiting for CI (`gh run watch`). " +
-			"Returns immediately with a taskId and the log paths; do NOT sleep or poll afterwards — you will be notified with the events, and they may arrive while you are waiting for the user. " +
-			`The watch ends after ${MINUTES} minutes (timeout_ms, max ${HOURS} h) or at the job's exit; the job itself keeps running — monitor_attach watches it again, monitor_stop kills it. Use persistent for a watch without a deadline.`,
+		description: MONITOR_DESCRIPTION,
 		promptSnippet: "start a background command (or WebSocket) and get notified on each event; the job outlives the watch",
-		promptGuidelines: [
-			"Do not sleep between commands that can run immediately — just run them.",
-			"To wait for a condition, use monitor with an until-loop (e.g. `until <check>; do sleep 2; done`) instead of sleeping: you get a notification when the loop exits.",
-			"For one-shot 'wait until done', prefer starting the command with monitor anyway and reacting to its exit notification.",
-			"Do not re-check a monitor: notifications arrive by themselves.",
-			"When a watch ends at its deadline the job is still running: use monitor_attach to keep receiving its output, or monitor_stop it once it is no longer needed — never start the command again for that.",
-		],
+		promptGuidelines: MONITOR_GUIDELINES,
 		parameters: MonitorParams,
 		annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
 		execute: async (_id, params) => toResult(runtime.start(params)),
@@ -112,10 +103,7 @@ export default function monitorExtension(api: ExtensionAPI) {
 	pi.registerTool({
 		name: "monitor_attach",
 		label: "Attach Monitor",
-		description:
-			"Watch again a job started with monitor in this session (same taskId): its new output from now on is delivered as events (nothing is replayed — the log files hold the earlier output), one notice when it exits, and the watch ends at its deadline like a fresh one. " +
-			"With neither timeout_ms nor persistent it restores the job's last watch policy. " +
-			"A job that already ended is answered with its exit info and the last lines of its logs, and no watch is created; a job with an active watch cannot get a second one.",
+		description: MONITOR_ATTACH_DESCRIPTION,
 		promptSnippet: "resume notifications from a job whose watch ended (deadline) or that you are not watching",
 		parameters: MonitorAttachParams,
 		annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
