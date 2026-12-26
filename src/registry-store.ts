@@ -4,8 +4,8 @@
  * rename), keep a damaged file aside, delete a pruned job's logs. The data
  * side — parsing, merging, serialising — is the pure `./registry-file.ts`.
  * Every operation is best effort: the registry is never allowed to crash the
- * session (spec edge case), so a failure to write is swallowed and reported
- * as false.
+ * session (spec edge case). A failure to write is reported on stderr once
+ * per store (reset by a successful write) and as `false` to the caller.
  */
 
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -24,7 +24,7 @@ export function registryPath(logDirectory: string): string {
 export interface RegistryStore {
 	/** The parsed registry, or undefined when there is none or it is corrupt (a corrupt file is kept aside as `jobs.json.corrupt`). */
 	load(): RegistryFile | undefined;
-	/** Atomically replaces the file; false when it could not be written (a missing directory is created). */
+	/** Atomically replaces the file; false when it could not be written (a missing directory is created; the failure is reported on stderr once until a write succeeds). */
 	save(file: RegistryFile): boolean;
 	/** Deletes a job's two log files (pruning). */
 	removeLogs(job: JobRecord): void;
@@ -32,6 +32,9 @@ export interface RegistryStore {
 
 export function createRegistryStore(logDirectory: string): RegistryStore {
 	const path = registryPath(logDirectory);
+	// A failed write is reported once per store (so a read-only directory does not flood the session's stderr);
+	// a write that succeeds resets it, so a later failure is heard again.
+	let reported = false;
 	return {
 		load() {
 			let text: string;
@@ -56,8 +59,13 @@ export function createRegistryStore(logDirectory: string): RegistryStore {
 				const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
 				writeFileSync(temp, serialise(file), "utf8");
 				renameSync(temp, path);
+				reported = false;
 				return true;
-			} catch {
+			} catch (err) {
+				if (!reported) {
+					reported = true;
+					console.error(`pi-monitor: could not write the registry ${path} (${err instanceof Error ? err.message : String(err)}); jobs keep running, later writes retry.`);
+				}
 				return false;
 			}
 		},
