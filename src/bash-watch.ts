@@ -41,8 +41,10 @@ export interface BashWatchOptions {
 	logDirectory?: string;
 	/** Log polling interval of the job (default `DEFAULT_POLL_MS`). */
 	pollMs?: number;
-	/** Events batching interval (default `FLUSH_INTERVAL_MS`). */
+	/** Events debounce (default `FLUSH_INTERVAL_MS`). */
 	flushMs?: number;
+	/** Max-wait of the events debounce (default `MAX_WAIT_MS`). */
+	maxWaitMs?: number;
 	/** The quiet part of the watch policy (`notifyOn`); absent = every line is an event. */
 	quiet?: QuietPolicy;
 	/** SIGKILL follows SIGTERM after this long (default `KILL_ESCALATE_MS`). */
@@ -59,8 +61,10 @@ export interface BashWatchAttachOptions {
 	description: string;
 	/** Watch deadline in ms; 0 = none (persistent). */
 	timeoutMs: number;
-	/** Events batching interval (default `FLUSH_INTERVAL_MS`). */
+	/** Events debounce (default `FLUSH_INTERVAL_MS`). */
 	flushMs?: number;
+	/** Max-wait of the events debounce (default `MAX_WAIT_MS`). */
+	maxWaitMs?: number;
 	/** The quiet part of the watch policy (`notifyOn`); absent = every line is an event. */
 	quiet?: QuietPolicy;
 	deliver: WatchCoreOptions["deliver"];
@@ -103,6 +107,7 @@ export function createBashWatch(options: BashWatchOptions): BashWatch {
 		description: options.description,
 		timeoutMs: options.timeoutMs,
 		flushMs: options.flushMs,
+		maxWaitMs: options.maxWaitMs,
 		quiet: options.quiet,
 		deliver: options.deliver,
 		onEnded: options.onEnded,
@@ -136,6 +141,7 @@ export function watchBashJob(options: BashWatchAttachOptions): BashWatch {
 		logs,
 		pid: job.pid,
 		flushMs: options.flushMs,
+		maxWaitMs: options.maxWaitMs,
 		untilExit: quiet?.untilExit,
 		deliver: options.deliver,
 		onEnded: (watch) => {

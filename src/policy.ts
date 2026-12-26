@@ -6,7 +6,8 @@
 export const DEFAULT_TIMEOUT_MS = 10 * 60_000; // 10 min
 /** Ends the watch only (the job keeps running). The job TTL of the durable-registry ticket will bound it. */
 export const MAX_TIMEOUT_MS = 24 * 60 * 60_000; // 24 h
-export const FLUSH_INTERVAL_MS = 2_000; // batch events, notify at most every 2s
+export const FLUSH_INTERVAL_MS = 2_000; // debounce: an events notice goes out this long after the last new line
+export const MAX_WAIT_MS = 30_000; // … or at most this long after the first pending one, so a continuous stream still notifies
 export const MAX_EVENTS_PER_NOTICE = 15;
 export const MAX_LINE_LENGTH = 500;
 export const MAX_PENDING = 200; // drop-oldest cap on buffered lines

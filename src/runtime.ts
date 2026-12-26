@@ -31,7 +31,10 @@ export interface MonitorRuntimeOptions {
 	cwd?: string;
 	now?: () => number;
 	pollMs?: number;
+	/** Events debounce (default 2 s). */
 	flushMs?: number;
+	/** Max-wait of the debounce (default 30 s). */
+	maxWaitMs?: number;
 	escalateMs?: number;
 	/** Test seam over the policy's default deadline (10 min); the maximum stays the 24 h constant. */
 	defaultTimeoutMs?: number;
@@ -142,6 +145,7 @@ export class MonitorRuntime {
 			description: job.description,
 			timeoutMs: policy.timeoutMs,
 			flushMs: this.options.flushMs,
+			maxWaitMs: this.options.maxWaitMs,
 			quiet: policy,
 			deliver: this.options.deliver,
 			onEnded: (core) => this.onEnded(core),
@@ -247,6 +251,7 @@ export class MonitorRuntime {
 			logDirectory: this.options.logDirectory,
 			pollMs: this.options.pollMs,
 			flushMs: this.options.flushMs,
+			maxWaitMs: this.options.maxWaitMs,
 			quiet: policy,
 			escalateMs: this.options.escalateMs,
 			deliver: this.options.deliver,
@@ -281,7 +286,7 @@ export class MonitorRuntime {
 	}
 
 	private startWs(id: string, url: string, description: string, policy: WatchPolicy): Watch {
-		const core = new WatchCore({ id, description, kind: "ws", deliver: this.options.deliver, onEnded: (watch) => this.onEnded(watch) });
+		const core = new WatchCore({ id, description, kind: "ws", flushMs: this.options.flushMs, maxWaitMs: this.options.maxWaitMs, deliver: this.options.deliver, onEnded: (watch) => this.onEnded(watch) });
 		const ws = new WebSocket(url);
 		ws.addEventListener("message", (ev) => {
 			const text = typeof ev.data === "string" ? ev.data : "[binary frame]";

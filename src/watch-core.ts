@@ -1,15 +1,20 @@
 /**
  * The lifecycle shared by every watch (pure bookkeeping: no timers beyond its
- * own, no delivery): pending lines with the drop-oldest cap, the 2 s batching
- * of events notices, the optional deadline and the single final notice.
+ * own, no delivery): pending lines with the drop-oldest cap, the batching of
+ * events notices, the optional deadline and the single final notice.
  * The glue supplies `deliver` (format + send); bash watches get their lines
  * from `./bash-watch.ts`, ws watches from the glue's WebSocket handler.
+ *
+ * Batching is a debounce with a max-wait (spec R5 / D7): an events notice
+ * goes out `flushMs` (2 s) after the last new line, and at the latest
+ * `maxWaitMs` (30 s) after the first pending one — so a burst is one notice
+ * and a continuous stream is one notice per max-wait, never silence.
  */
 
 import { EventBuffer } from "./event-buffer.ts";
 import type { NoticeStats } from "./notice.ts";
 import type { LogPaths } from "./paths.ts";
-import { FLUSH_INTERVAL_MS } from "./policy.ts";
+import { FLUSH_INTERVAL_MS, MAX_WAIT_MS } from "./policy.ts";
 
 export interface Notice {
 	watch: WatchCore;
@@ -30,8 +35,10 @@ export interface WatchCoreOptions {
 	logs?: LogPaths;
 	/** The job's pid (bash watches), named in the deadline notice. */
 	pid?: number;
-	/** Events batching interval (default `FLUSH_INTERVAL_MS`). */
+	/** Events debounce (default `FLUSH_INTERVAL_MS`): the notice goes out this long after the last new line. */
 	flushMs?: number;
+	/** Max-wait (default `MAX_WAIT_MS`): the notice goes out at the latest this long after the first pending line. */
+	maxWaitMs?: number;
 	/** Quiet policy: no `events` notices — the lines still fill the buffer for the final notice. */
 	untilExit?: boolean;
 	/** Formats and sends a notice. */
@@ -52,10 +59,12 @@ export class WatchCore {
 	/** Why the watch ended (the final notice's reason, or the one given to `dispose`). */
 	endReason: string | undefined;
 	private readonly flushMs: number;
+	private readonly maxWaitMs: number;
 	private readonly untilExit: boolean;
 	private readonly deliver: WatchCoreOptions["deliver"];
 	private readonly onEnded: WatchCoreOptions["onEnded"];
 	private flushTimer?: ReturnType<typeof setTimeout>;
+	private maxWaitTimer?: ReturnType<typeof setTimeout>;
 	private deadlineTimer?: ReturnType<typeof setTimeout>;
 
 	constructor(options: WatchCoreOptions) {
@@ -65,6 +74,7 @@ export class WatchCore {
 		this.logs = options.logs;
 		this.pid = options.pid;
 		this.flushMs = options.flushMs ?? FLUSH_INTERVAL_MS;
+		this.maxWaitMs = options.maxWaitMs ?? MAX_WAIT_MS;
 		this.untilExit = options.untilExit === true;
 		this.deliver = options.deliver;
 		this.onEnded = options.onEnded;
@@ -100,16 +110,12 @@ export class WatchCore {
 		this.deliver({ watch: this, lines: [line], isFinal: false, reason: "blocked", question });
 	}
 
-	/** Deliver the pending lines now (the 2 s batch timer calls this). */
+	/** Deliver the pending lines now (either batching timer calls this; the deadline and the exit finalize instead). */
 	flush(): void {
-		if (this.flushTimer) {
-			clearTimeout(this.flushTimer);
-			this.flushTimer = undefined;
-		}
+		this.clearFlushTimers();
 		if (this.closed || this.events.pending.length === 0) return;
 		const lines = this.events.drain();
 		this.deliver({ watch: this, lines, isFinal: false, reason: undefined });
-		this.scheduleFlush();
 	}
 
 	/** `onExpire` when the deadline passes; `ms` ≤ 0 arms nothing. */
@@ -139,16 +145,28 @@ export class WatchCore {
 		this.onEnded?.(this);
 	}
 
+	/** Debounce: every new line re-arms the flush timer; the max-wait timer runs once per batch, from its first line. */
 	private scheduleFlush(): void {
-		if (this.closed || this.flushTimer) return;
+		if (this.closed || this.untilExit) return;
+		if (this.flushTimer) clearTimeout(this.flushTimer);
 		this.flushTimer = setTimeout(() => this.flush(), this.flushMs);
 		this.flushTimer.unref?.();
+		if (!this.maxWaitTimer) {
+			this.maxWaitTimer = setTimeout(() => this.flush(), this.maxWaitMs);
+			this.maxWaitTimer.unref?.();
+		}
+	}
+
+	private clearFlushTimers(): void {
+		if (this.flushTimer) clearTimeout(this.flushTimer);
+		this.flushTimer = undefined;
+		if (this.maxWaitTimer) clearTimeout(this.maxWaitTimer);
+		this.maxWaitTimer = undefined;
 	}
 
 	private clearTimers(): void {
 		if (this.deadlineTimer) clearTimeout(this.deadlineTimer);
 		this.deadlineTimer = undefined;
-		if (this.flushTimer) clearTimeout(this.flushTimer);
-		this.flushTimer = undefined;
+		this.clearFlushTimers();
 	}
 }

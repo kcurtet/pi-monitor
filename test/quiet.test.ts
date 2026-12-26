@@ -216,3 +216,36 @@ test("untilExit + notifyOn: only the matching lines are counted and carried by t
 	assert.equal(h.events().length, 0);
 	assert.equal(stdoutLog(h), "keep 1\ndrop\nkeep 2\n");
 });
+
+test("AC (b) quiet: 50 lines 20 ms apart from a real job → exactly one events notice, 300 ms (scaled 2 s) after the last line", { timeout: 20_000 }, async () => {
+	const h = harness({ flushMs: 300 });
+	h.start('for i in $(seq 1 50); do echo "line $i"; sleep 0.02; done; sleep 30', { persistent: true });
+	await waitFor(() => h.events()[0], "the events notice", 6_000);
+	await sleep(500);
+	assert.equal(h.events().length, 1, `one notice for the burst: ${JSON.stringify(h.events().map((n) => n.lines.length))}`);
+	const notice = h.events()[0];
+	assert.equal(notice.lines.length, 50, "the whole burst, in order");
+	assert.equal(notice.lines[0], "line 1");
+	assert.equal(notice.lines.at(-1), "line 50");
+	const lastLineOnDisk = 50 * 20; // the 50th line is written ~1 s after the start (50 × sleep 0.02)
+	const firstPoll = 25;
+	const earliest = lastLineOnDisk + 300 - firstPoll - 60; // 300 ms of debounce after the last line reached the disk; the poll adds ≤ 25 ms
+	assert.ok(notice.at - h.rt.watches.get("mon-1")!.core.startedAt >= earliest, `not before the debounce after the last line: ${notice.at - h.rt.watches.get("mon-1")!.core.startedAt} ms`);
+	await h.stopAll();
+});
+
+test("AC (c) quiet: a real job printing a line every 100 ms with a 2 s debounce → the max-wait (700 ms, scaled 30 s) sends notices during the stream, not zero", { timeout: 20_000 }, async () => {
+	const h = harness({ flushMs: 2_000, maxWaitMs: 700 });
+	h.start('for i in $(seq 1 25); do echo "tick $i"; sleep 0.1; done; sleep 30', { persistent: true });
+	// 2.5 s of output: the debounce (2 s) can never elapse between two lines; without the max-wait the first notice would come 2 s after the job went quiet.
+	const during = await waitFor(() => (h.events().length >= 2 ? h.events().slice() : undefined), "two notices during the stream", 2_400);
+	assert.ok(during[0].at - during[0].watch.startedAt >= 650, `the first one no earlier than the max-wait: ${during[0].at - during[0].watch.startedAt} ms`);
+	assert.ok(during[1].at - during[0].at >= 600, `spaced by the max-wait: ${during[1].at - during[0].at} ms`);
+	const rest = await waitFor(() => (h.events().flatMap((n) => n.lines).length === 25 ? h.events() : undefined), "the last line to be delivered", 4_000);
+	assert.deepEqual(rest.flatMap((n) => n.lines), Array.from({ length: 25 }, (_, i) => `tick ${i + 1}`), "every line once, in order, over the notices");
+	assert.ok(rest.length >= 3 && rest.length <= 5, `one notice per max-wait: ${rest.length}`);
+	for (const n of rest) assert.ok(n.text.includes("Full output:"), "every notice names the log path");
+	await sleep(300);
+	assert.equal(h.events().length, rest.length, "nothing more once every line was delivered");
+	await h.stopAll();
+});
