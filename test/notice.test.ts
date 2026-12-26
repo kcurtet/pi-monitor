@@ -183,6 +183,8 @@ test("tool result text: monitor started (id, logs, expiry), attached (policy, no
 	const emptyPattern = formatStarted({ id: "mon-2", description: "d", kind: "command", policy: resolveWatchPolicy({ notifyOn: "" }), logs: logPaths("/logs", "mon-2") });
 	assert.equal(emptyPattern, "Monitor started (task mon-2, command, watch ends in 600s unless the job exits first — the job itself keeps running). Logs: /logs/mon-2.stdout.log (stderr: /logs/mon-2.stderr.log). " +
 		"You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply.", "notifyOn \"\" is no filter: no `Only lines matching /(?:)/` sentence");
+	const wsStall = formatStarted({ id: "mon-5", description: "d", kind: "websocket", policy: { timeoutMs: 0, persistent: true, notifyOn: undefined, untilExit: false, stallMs: 5_000 }, logs: undefined });
+	assert.doesNotMatch(wsStall, /stalled/, `stallMs is not a ws promise (no job behind it): ${wsStall}`);
 	const persistent = formatStarted({ id: "mon-2", description: "d", kind: "websocket", policy: { timeoutMs: 0, persistent: true, notifyOn: undefined, untilExit: false, stallMs: 0 }, logs: undefined });
 	assert.ok(persistent.startsWith("Monitor started (task mon-2, websocket, persistent — runs until monitor_stop or session end). "), persistent);
 

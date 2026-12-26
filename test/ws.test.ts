@@ -126,6 +126,8 @@ test("a ws watch takes notifyOn (only matching frames are events) and the deboun
 	const h = harness();
 	const started = h.rt.start({ ws: server.url, description: "feed", notifyOn: "^keep", stallMs: 400, timeout_ms: 999_999_999 });
 	assert.equal(started.details.timeoutMs, 86_400_000, "the ws deadline is capped at 24 h = 86 400 000 ms (no job behind it)");
+	assert.doesNotMatch(started.text, /stalled/, `stallMs is ignored on a ws watch: the start text must not promise a stalled notice: ${started.text}`);
+	assert.equal("stallMs" in started.details, false, "and the details do not report a stallMs the watch will never honour");
 	await server.connected;
 	server.send("drop me");
 	server.send("keep this");

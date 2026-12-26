@@ -62,14 +62,18 @@ export function formatStarted(view: { id: string; description: string; kind: "co
 	const what = view.policy.untilExit
 		? "You will be notified when it exits, at the deadline, and if it blocks or stalls — not on each event (untilExit). Keep working — do not poll or sleep. A notice may arrive while you are waiting for the user — it is not their reply."
 		: "You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply.";
-	return `Monitor started (task ${view.id}, ${view.kind}, ${expiry}).${logs} ${what}${formatQuietPolicy(view.policy)}`;
+	return `Monitor started (task ${view.id}, ${view.kind}, ${expiry}).${logs} ${what}${formatQuietPolicy(view.policy, view.kind)}`;
 }
 
-/** The quiet parameters the call set, as the result states them (nothing when none was). */
-export function formatQuietPolicy(policy: WatchPolicy): string {
+/**
+ * The quiet parameters the call set, as the result states them (nothing when
+ * none was). `stallMs` is a promise about a job: a ws watch has none and
+ * ignores it, so it is never stated for one.
+ */
+export function formatQuietPolicy(policy: WatchPolicy, kind: "command" | "websocket" = "command"): string {
 	const parts: string[] = [];
 	if (policy.notifyOn) parts.push(`Only lines matching ${policy.notifyOn} become events (everything still goes to the log files).`);
-	if (policy.stallMs > 0) parts.push(`If the job prints nothing for ${seconds(policy.stallMs)}s you get a stalled notice (the job is never killed for it).`);
+	if (kind === "command" && policy.stallMs > 0) parts.push(`If the job prints nothing for ${seconds(policy.stallMs)}s you get a stalled notice (the job is never killed for it).`);
 	return parts.length === 0 ? "" : ` ${parts.join(" ")}`;
 }
 

@@ -90,12 +90,14 @@ export class MonitorRuntime {
 	}
 
 	/** `monitor`: start a job (or a ws watch) and its watch. */
-	start(params: MonitorStartParams): OpResult<{ taskId: string; kind: WatchCore["kind"]; source: "command" | "websocket"; timeoutMs: number; persistent: boolean; description: string; untilExit: boolean; stallMs: number; notifyOn?: string; logs?: LogPaths }> {
+	start(params: MonitorStartParams): OpResult<{ taskId: string; kind: WatchCore["kind"]; source: "command" | "websocket"; timeoutMs: number; persistent: boolean; description: string; untilExit: boolean; stallMs?: number; notifyOn?: string; logs?: LogPaths }> {
 		const hasCmd = params.command !== undefined;
 		const hasWs = params.ws !== undefined;
 		if (hasCmd === hasWs) throw new Error("Provide exactly one of `command` or `ws`.");
 		if (params.ws !== undefined && !/^wss?:\/\//i.test(params.ws)) throw new Error("`ws` must be a ws:// or wss:// URL.");
-		const policy = resolveWatchPolicy(params, this.policy);
+		const resolved = resolveWatchPolicy(params, this.policy);
+		// stallMs promises a stalled notice about a job; a ws watch has no job and ignores it — its effective policy drops it, and the text and details follow.
+		const policy = params.command !== undefined ? resolved : { ...resolved, stallMs: 0 };
 		const id = this.nextId();
 		const watch = params.command !== undefined ? this.startBash(id, params.command, params.description, policy) : this.startWs(id, params.ws!, params.description, policy);
 		const logs = watch.bash?.logs;
@@ -110,7 +112,7 @@ export class MonitorRuntime {
 				persistent: policy.persistent,
 				description: params.description,
 				untilExit: policy.untilExit,
-				stallMs: policy.stallMs,
+				...(watch.bash ? { stallMs: policy.stallMs } : {}),
 				...(policy.notifyOn ? { notifyOn: policy.notifyOn.source } : {}),
 				...(logs ? { logs } : {}),
 			},
