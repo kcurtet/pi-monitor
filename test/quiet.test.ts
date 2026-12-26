@@ -122,9 +122,10 @@ test("AC (a) quiet: notifyOn \"ERROR\" — 100 lines of which 3 match → one ev
 	await h.stopAll();
 });
 
-test("AC (a) quiet: notifyOn applies to stderr lines too, matched on the raw line (before the [stderr] tag); a non-matching marker still raises the blocked notice", { timeout: 20_000 }, async () => {
+test("AC (a) quiet: notifyOn applies to stderr lines too, matched on the raw line — before the [stderr] tag (a pattern anchored at the start must still see the bare line); a non-matching marker still raises the blocked notice", { timeout: 20_000 }, async () => {
 	const h = harness({ flushMs: 150 });
-	h.start('echo "out fine"; echo "ERR from stderr" >&2; sleep 0.5; echo "::monitor-blocked:: Continue?"; sleep 30', { notifyOn: "ERR", persistent: true });
+	// `^ERR` matches the raw stderr line `ERR from stderr`; it would NOT match the tagged `[stderr] ERR from stderr` — so this is red if the filter ran after tagging.
+	h.start('echo "out fine"; echo "ERR from stderr" >&2; sleep 0.5; echo "::monitor-blocked:: Continue?"; sleep 30', { notifyOn: "^ERR", persistent: true });
 	const blocked = await waitFor(() => h.notices.find((n) => n.reason === "blocked"), "the blocked notice");
 	assert.equal(blocked.question, "Continue?");
 	await waitFor(() => h.events()[0], "the events notice");
@@ -398,4 +399,14 @@ test("a stalled job that exits or is stopped is never listed as stalled; a blank
 	await h2.stopAll();
 	assert.equal(stalledFlag(h2), false, "a killed job is never stalled");
 	assert.match(h2.rt.list().text, /^- mon-1 \[bash\] desc — killed after \d+s, watch ended\(stopped\)$/);
+});
+
+test("AC (a) quiet: the [stderr] tag is not part of the text notifyOn sees — a pattern anchored on the tag matches no line at all (neither stream); the log keeps both", { timeout: 20_000 }, async () => {
+	const h = harness({ flushMs: 150 });
+	h.start('echo "out line"; echo "err line" >&2; sleep 30', { notifyOn: "^\\[stderr\\]", persistent: true });
+	await sleep(500); // past the debounce and the poll: a line would have been delivered by now
+	assert.deepEqual(h.events(), [], `the tag is applied after the filter, so nothing matches: ${JSON.stringify(h.events().map((n) => n.lines))}`);
+	assert.equal(stdoutLog(h), "out line\n", "the log is unfiltered");
+	assert.equal(readFileSync(logPaths(h.dir, "mon-1").stderr, "utf8"), "err line\n", "the stderr log is unfiltered and untagged");
+	await h.stopAll();
 });

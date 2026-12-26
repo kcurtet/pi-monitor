@@ -6,7 +6,6 @@ import type { Duplex } from "node:stream";
 import test, { after } from "node:test";
 
 import { renderNotice } from "../src/notice.ts";
-import { MAX_TIMEOUT_MS } from "../src/policy.ts";
 import { MonitorRuntime } from "../src/runtime.ts";
 import type { Notice } from "../src/watch-core.ts";
 
@@ -125,13 +124,13 @@ test("a ws watch has no job: no footer entry, no attach, and /monitors <id> says
 test("a ws watch takes notifyOn (only matching frames are events) and the debounce; stallMs has nothing to detect on (no job) and times out at most in 24 h", { timeout: 15_000 }, async () => {
 	const server = await wsServer();
 	const h = harness();
-	const started = h.rt.start({ ws: server.url, description: "feed", notifyOn: "^keep", stallMs: 1_000, timeout_ms: 999_999_999 });
-	assert.equal(started.details.timeoutMs, MAX_TIMEOUT_MS, "the ws deadline is capped at 24 h (no job behind it)");
+	const started = h.rt.start({ ws: server.url, description: "feed", notifyOn: "^keep", stallMs: 400, timeout_ms: 999_999_999 });
+	assert.equal(started.details.timeoutMs, 86_400_000, "the ws deadline is capped at 24 h = 86 400 000 ms (no job behind it)");
 	await server.connected;
 	server.send("drop me");
 	server.send("keep this");
 	const notice = await waitFor(() => h.events()[0], "the events notice");
-	await sleep(700); // past the debounce, and past stallMs
+	await sleep(700); // past the debounce (100 ms) and well past stallMs (400 ms): an honoured stallMs would have fired by now
 	assert.deepEqual(h.events().flatMap((n) => n.lines), ["keep this"], "only the matching frame became an event");
 	assert.equal(h.notices.filter((n) => n.reason === "stalled").length, 0, "no stalled notice for a ws watch: there is no job to be silent");
 	assert.ok(!renderNotice(notice.watch, notice.lines, notice.isFinal, notice.reason).includes("Full output:"), "a ws watch has no log files to name");
