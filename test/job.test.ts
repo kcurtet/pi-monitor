@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 
-import { startJob, killJobGroup, groupAlive } from "../src/job.ts";
+import { startJob, killJobGroup, groupAlive, signalGroup, type Kill } from "../src/job.ts";
 import { logPaths } from "../src/paths.ts";
 
 /**
@@ -90,3 +90,42 @@ test("job: a group that ignores SIGTERM is SIGKILLed by the escalation (gone by 
 	assert.equal(groupAlive(job.pgid), false, "SIGKILL escalation took it down");
 });
 
+
+/**
+ * Not a process group on this machine (above `kernel.pid_max`): even if a fake
+ * `kill` were ignored, nothing real could be signalled through it.
+ */
+const NO_SUCH_PGID = 0x7fff_ffff;
+type Call = [pid: number, signal: NodeJS.Signals | 0];
+const killError = (code: string) => Object.assign(new Error(`kill ${code}`), { code });
+
+test("signalGroup: ESRCH on the group → nothing else is signalled (the leader is in that group, so it is gone; its pid may be reused)", () => {
+	const calls: Call[] = [];
+	const kill: Kill = (pid, signal) => {
+		calls.push([pid, signal]);
+		throw killError("ESRCH");
+	};
+	assert.equal(signalGroup(NO_SUCH_PGID, "SIGTERM", kill), false);
+	assert.deepEqual(calls, [[-NO_SUCH_PGID, "SIGTERM"]]);
+});
+
+test("signalGroup: EPERM on the group → the leader's pid alone is tried", () => {
+	const calls: Call[] = [];
+	const kill: Kill = (pid, signal) => {
+		calls.push([pid, signal]);
+		if (pid < 0) throw killError("EPERM");
+	};
+	assert.equal(signalGroup(NO_SUCH_PGID, "SIGKILL", kill), true);
+	assert.deepEqual(calls, [[-NO_SUCH_PGID, "SIGKILL"], [NO_SUCH_PGID, "SIGKILL"]]);
+});
+
+test("killJobGroup: the SIGKILL escalation repeats the group signal only — never the bare pid of a dead leader", async () => {
+	const calls: Call[] = [];
+	const kill: Kill = (pid, signal) => {
+		calls.push([pid, signal]);
+		throw killError("ESRCH");
+	};
+	killJobGroup(NO_SUCH_PGID, 20, kill);
+	await sleep(60);
+	assert.deepEqual(calls, [[-NO_SUCH_PGID, "SIGTERM"], [-NO_SUCH_PGID, "SIGKILL"]]);
+});

@@ -59,10 +59,13 @@ export function startJob(command: string, logs: LogPaths): Job {
 	}
 }
 
+/** `process.kill`, or a test double that records instead of signalling. */
+export type Kill = (pid: number, signal: NodeJS.Signals | 0) => unknown;
+
 /** True when at least one process of the group still exists. */
-export function groupAlive(pgid: number): boolean {
+export function groupAlive(pgid: number, kill: Kill = process.kill): boolean {
 	try {
-		process.kill(-pgid, 0);
+		kill(-pgid, 0);
 		return true;
 	} catch {
 		return false;
@@ -70,22 +73,31 @@ export function groupAlive(pgid: number): boolean {
 }
 
 /**
- * Sends `signal` to the whole group, falling back to the leader alone if the
- * group signal fails (mirrors pi's `killProcessTree`). Returns false when
- * nothing was signalled (already gone).
+ * Sends `signal` to the whole group. Returns false when nothing was signalled
+ * (already gone).
+ *
+ * The bare pid is tried only when the group signal fails with EPERM. On ESRCH
+ * the group is empty, and the leader belongs to it, so the leader is gone too:
+ * signalling its pid then could only reach an unrelated process that has
+ * reused it — and the SIGKILL escalation repeats the attempt 5 s later.
  */
-export function signalGroup(pgid: number, signal: NodeJS.Signals): boolean {
+export function signalGroup(pgid: number, signal: NodeJS.Signals, kill: Kill = process.kill): boolean {
 	try {
-		process.kill(-pgid, signal);
+		kill(-pgid, signal);
+		return true;
+	} catch (err) {
+		if (errnoCode(err) !== "EPERM") return false;
+	}
+	try {
+		kill(pgid, signal);
 		return true;
 	} catch {
-		try {
-			process.kill(pgid, signal);
-			return true;
-		} catch {
-			return false;
-		}
+		return false;
 	}
+}
+
+function errnoCode(err: unknown): string | undefined {
+	return (err as NodeJS.ErrnoException | undefined)?.code;
 }
 
 /**
@@ -93,9 +105,9 @@ export function signalGroup(pgid: number, signal: NodeJS.Signals): boolean {
  * Returns a function that cancels the escalation (call it only once the group
  * is known to be gone).
  */
-export function killJobGroup(pgid: number, escalateMs = KILL_ESCALATE_MS): () => void {
-	signalGroup(pgid, "SIGTERM");
-	const timer = setTimeout(() => signalGroup(pgid, "SIGKILL"), escalateMs);
+export function killJobGroup(pgid: number, escalateMs = KILL_ESCALATE_MS, kill: Kill = process.kill): () => void {
+	signalGroup(pgid, "SIGTERM", kill);
+	const timer = setTimeout(() => signalGroup(pgid, "SIGKILL", kill), escalateMs);
 	timer.unref?.();
 	return () => clearTimeout(timer);
 }
