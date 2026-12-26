@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
@@ -267,4 +267,34 @@ test("session shutdown kills every running job, watched or not, and sends no not
 	assert.equal(h.finals().length, finalsBefore, "no notice on shutdown");
 	assert.equal(h.rt.watches.size, 0);
 	assert.equal(h.rt.stop({ taskId: "all" }).details.stopped.length, 0, "nothing is running after shutdown");
+});
+
+test("spawn failure at the runtime level (log directory under a regular file → ENOTDIR) → no job record and no watch left; monitor_attach and monitor_stop answer, and the error notice is the only one", { timeout: 20_000 }, async () => {
+	const file = join(mkdtempSync(join(tmpdir(), "pi-monitor-rt-")), "not-a-dir");
+	dirs.push(join(file, ".."));
+	writeFileSync(file, "");
+	const h = harness({ logDirectory: join(file, "pi-monitor") });
+	const started = h.start("sleep 600");
+	assert.equal(started.details.taskId, "mon-1");
+	assert.equal(h.rt.jobs.size, 0, "a job that could not be spawned gets no job record");
+
+	// The failure is reported on the next tick (after the tool returned): the error notice, then the watch is forgotten.
+	const error = await waitFor(() => h.finals()[0], "the error notice");
+	assert.equal(error.reason, "error");
+	assert.deepEqual(error.lines.map((l) => l.replace(/: .*$/, "")), ["[spawn error] ENOTDIR"]);
+	assert.equal(h.rt.jobs.size, 0);
+	assert.equal(h.rt.watches.size, 0, "nothing runs, nothing is watched");
+
+	const attached = h.rt.attach({ taskId: "mon-1" });
+	assert.equal(attached.details.attached, false);
+	assert.match(attached.text, /^No job with taskId mon-1\./);
+	const stopped = h.rt.stop({ taskId: "all" });
+	assert.deepEqual(stopped.details, { stopped: [] });
+	assert.match(stopped.text, /^Nothing to stop: no running monitors\.$/);
+	assert.match(h.rt.list().text, /^No running monitors\.$/);
+	assert.deepEqual(h.rt.lines(), []);
+
+	await sleep(200);
+	assert.deepEqual(h.finals(), [error], "no other notice: nothing was started, so nothing exited, got a watch or was stopped");
+	assert.equal(h.rt.watches.size, 0);
 });
