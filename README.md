@@ -42,11 +42,12 @@ WebSocket watches take `notifyOn`, `untilExit` and the debounce too; they have n
 While there is something to show, pi's footer carries **one `pi-monitor` status line** (it shares the footer's status line with the other extensions and is cut to the terminal width, so it stays compact):
 
 ```
-monitor 5 running · ⛔ mon-3 deploy 5s · ⚠ mon-4 test 1m 05s · mon-1 build 12s · +2 more
+monitor 5 running · ⛔ mon-3 deploy 5s · ⚠ mon-4 test 1m 05s · mon-1 build 12s · +1 more · +1 elsewhere
 ```
 
 - A **running count**, then per job `id short-description` (cut to 20 characters) and its outcome: the elapsed time (`12s`, `1m 05s`, `2h 13m`) while it runs, `exit N` (or `signal X`) once it exited, `killed` once `monitor_stop` got it. Blocked jobs come first with `⛔`, then stalled ones with `⚠` (the flag of the job's watch with `stallMs`: up when that watch sees the job silent for `stallMs`, down with its next line, gone when that watch ends), then the rest by start time. At most 3 jobs are listed, then `+N more` — `/monitors` has them all.
-- It shows the jobs running now — from every pi session sharing the registry, as far as this session has reloaded it (see "What happens across restarts") — **plus the jobs that ended since this session started**, so their outcome stays visible; jobs that ended in an earlier pi runtime are in `monitor_list` / `/monitors` but not in the footer. With no job to show the status is cleared and the footer is back to its two built-in lines.
+- The line is **scoped to the session's directory** (plus what this session touched): the jobs recorded in the directory pi runs in — the `cwd` of the pi process that started them, compared as recorded, so the same directory reached through a symlink counts as another one — plus the jobs this session started, attached a watch to, stopped or whose TTL it applied, wherever they were recorded. Every other **running** job of the registry is collapsed into the last segment, `+N elsewhere` (dim, after `+N more` when both appear): the count in `monitor N running` is always the total, the per-job segments are this session's. A job of another directory that this session never touched is not in the footer even after it ended — it is in `monitor_list` / `/monitors` — and a blocked job of another directory is behind the count, never a `⛔` here.
+- It shows those jobs running now — from every pi session sharing the registry, as far as this session has reloaded it (see "What happens across restarts") — **plus the ones that ended since this session started**, so their outcome stays visible; a touched job stays in full after its watch ended at the deadline and after it ended, until the next session start. With nothing of this session to show and nothing running anywhere, the status is cleared and the footer is back to its two built-in lines.
 - It updates every second while a job runs. Colours come from the pi theme, per job: `error` for a blocked job, `warning` for a stalled one, `dim` otherwise. No status is set in print/JSON mode (there is no footer).
 
 ## Blocked: asking the user for a decision
@@ -113,15 +114,15 @@ src/blocked.ts       pure: the blocked protocol — the `::monitor-blocked::` ma
 src/stall-timer.ts    pure (timers only, like watch-core): the watch's stall detector and its `stalled` flag — one timer, re-armed by every output line, fires after stallMs of silence
 src/watch-core.ts    pure: watch lifecycle shared by command and ws watches (events debounce with max-wait, untilExit, deadline, blocked / stalled notices, final notice)
 src/registry.ts      pure: attached watches map + the monitor_list and /monitors text (list line, per-job tail)
-src/footer.ts        pure: the footer status line — running count, per-job outcome, blocked/stalled first, +N more (segments with a tone)
+src/footer.ts        pure: the footer status line — total running count, per-job outcome, blocked/stalled first, +N more, +N elsewhere for the jobs running outside this session (segments with a tone)
 src/footer-controller.ts  Node: shows the line through an injected sink, refreshes it every second only while a job runs
 src/job.ts           Node: detached spawn with log file descriptors, process-group kill
 src/bash-job.ts      Node: a started job observed for its whole life — it reads its own two logs (onLine, watch or not), exit listeners, kill, release at shutdown; observeJob: the same for a job another session started
 src/bash-watch.ts    Node: a watch on a bash job = a subscription to the job's lines + watch core (start a job, or attach to a running one)
-src/runtime.ts       Node: the session's jobs + watches; the operations behind the tools (deliver injected); the registry saved on every change, shutdown (detaches), reconcile at session start, the TTL timer
+src/runtime.ts       Node: the session's jobs + watches; the operations behind the tools (deliver injected); the registry saved on every change, shutdown (detaches), reconcile at session start, the TTL timer; the footer's job list, scoped to the session's directory (`sessionCwd()`, injected) plus what this runtime touched
 src/tail.ts          Node: file tailer (polling; restarts from 0 if the file is deleted or replaced), last-lines read
-test/helpers.ts      the quiet-watch and durable-jobs tests' harness (real processes on the runtime, teardown by pgid) — shared by four test files, which run in parallel
-test/*.test.ts       node --test on the pure modules, plus real-process tests (≈18 s wall; the quiet-watch tests wait in real time, split over three files; test/durable.test.ts runs two runtimes over one registry directory)
+test/helpers.ts      the quiet-watch, durable-jobs and footer-scope tests' harness (real processes on the runtime, teardown by pgid) — shared by five test files, which run in parallel
+test/*.test.ts       node --test on the pure modules, plus real-process tests (≈18 s wall; the quiet-watch tests wait in real time, split over three files; test/durable.test.ts runs two runtimes over one registry directory; test/footer-scope.test.ts runs two sessions in two directories over one registry)
 test/new-session.test.ts  the glue itself: the factory called twice on one module, as /new does (session_shutdown, then a second AgentSession) — real processes, a temp agent dir
 test/pi-packages.ts  test-only resolve hook (module.register) that lets a plain node import index.ts: its bare typebox import is answered from pi's install, where tsconfig.check.json says it is
 ```
