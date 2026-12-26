@@ -32,11 +32,12 @@ after(() => {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function waitFor<T>(probe: () => T | undefined, what: string, timeoutMs = 10_000): Promise<T> {
+/** Polls `probe` every 20 ms until it yields something other than `undefined`/`false` — both mean "not yet", so a boolean probe (`length === 2`) waits as intended. */
+async function waitFor<T>(probe: () => T | undefined | false, what: string, timeoutMs = 10_000): Promise<T> {
 	const deadline = Date.now() + timeoutMs;
 	for (;;) {
 		const value = probe();
-		if (value !== undefined) return value;
+		if (value !== undefined && value !== false) return value;
 		if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
 		await sleep(20);
 	}
@@ -236,6 +237,7 @@ test("monitor_attach: an unknown id is an error text; the job's last policy is r
 	assert.equal(restored.details.policyRestored, true);
 	assert.match(restored.text, /Watch ends in 1s unless the job exits first/);
 	await waitFor(() => h.finals().length === 2, "the second deadline (restored policy)", 3_000);
+	assert.equal(h.finals()[1].reason, "deadline", "the second deadline notice arrives under the restored policy");
 	assert.equal(h.rt.jobs.get("mon-1")!.state, "running");
 	h.rt.stop({ taskId: "all" });
 });
