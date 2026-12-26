@@ -46,7 +46,7 @@ import { FooterController } from "./src/footer-controller.ts";
 import { renderNotice } from "./src/notice.ts";
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS } from "./src/policy.ts";
 import { NO_MONITORS_TEXT } from "./src/registry.ts";
-import { MONITOR_ATTACH_DESCRIPTION, MONITOR_DESCRIPTION, MONITOR_GUIDELINES } from "./src/results.ts";
+import { MONITOR_ATTACH_DESCRIPTION, MONITOR_DESCRIPTION, MONITOR_GUIDELINES, NOTIFY_ON_TEXT } from "./src/results.ts";
 import { MonitorRuntime } from "./src/runtime.ts";
 import type { OpResult } from "./src/runtime.ts";
 import type { Notice } from "./src/watch-core.ts";
@@ -69,16 +69,15 @@ function notify(pi: ExtensionAPI, notice: Notice): void {
 	);
 }
 
-/** The tool result shape pi expects from an operation's text + details. */
-function toResult(result: OpResult) {
-	return { content: [{ type: "text" as const, text: result.text }], details: result.details };
+/** The tool result shape pi expects from an operation's text + details; `isError` passes through (a refused parameter is an error result that keeps its details). */
+function toResult(result: OpResult<unknown>) {
+	return { content: [{ type: "text" as const, text: result.text }], details: result.details, ...(result.isError ? { isError: true } : {}) };
 }
 
 const MINUTES = DEFAULT_TIMEOUT_MS / 60000;
 const HOURS = MAX_TIMEOUT_MS / 3_600_000;
 const DEADLINE_TEXT = `The deadline ends the watch only — the job keeps running and you are told how to re-attach (monitor_attach). Default ${MINUTES} minutes, max ${HOURS} h and never beyond the job's TTL. Ignored when persistent is true.`;
 const TTL_TEXT = "The job's time to live from its start: at expiry the job is killed (its whole process group) and recorded killed(ttl). Default 24 h, range 1 min – 7 days. timeout_ms never outlives it; persistent means no watch deadline, not an immortal job.";
-const NOTIFY_ON_TEXT = "JavaScript regular expression (case-sensitive); only output lines matching it become events — everything still goes to the log files. For chatty output.";
 const UNTIL_EXIT_TEXT = "No events notices at all: only the exit notice (plus deadline, blocked and stalled). For chatty jobs when you only need to know how they end.";
 const STALL_MS_TEXT = "Opt-in stall detection: one stalled notice if the job prints nothing for this many ms (the job is never killed for it; the footer shows ⚠ until it prints again). Leave it off for jobs that are legitimately silent (until-loops with sleep).";
 const QUIET_PARAMS = {

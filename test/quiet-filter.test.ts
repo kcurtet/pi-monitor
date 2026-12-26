@@ -45,7 +45,9 @@ test("AC (a) quiet: notifyOn applies to stderr lines too, matched on the raw lin
 
 test("AC (a) quiet error: an invalid notifyOn is a tool error before anything starts — no job, no watch, no process, no id consumed; the same on monitor_attach (the job's policy untouched)", { timeout: 20_000 }, async () => {
 	const h = harness();
-	assert.throws(() => h.start("sleep 30", { notifyOn: "(unclosed" }), /^Error: notifyOn must be a valid JavaScript regular expression/);
+	const refusedStart = h.start("sleep 30", { notifyOn: "(unclosed" });
+	assert.equal(refusedStart.isError, true, "a tool error result (isError) — since #16 an answer, not a throw");
+	assert.match(refusedStart.text, /^notifyOn must be a valid JavaScript regular expression/);
 	assert.equal(h.rt.jobs.size, 0, "no job record");
 	assert.equal(h.rt.watches.size, 0, "no watch");
 	assert.deepEqual(h.rt.lines(), [], "nothing to list");
@@ -61,8 +63,11 @@ test("AC (a) quiet error: an invalid notifyOn is a tool error before anything st
 	h.rt.watches.get("mon-1")!.core.dispose("deadline");
 	await sleep(0);
 	const before = h.rt.jobs.get("mon-1")!.policy;
-	assert.throws(() => h.rt.attach({ taskId: "mon-1", notifyOn: "(" }), /^Error: notifyOn must be a valid JavaScript regular expression/);
-	assert.throws(() => h.rt.attach({ taskId: "mon-1", notifyOn: "[a-" }), /notifyOn must be a valid/);
+	for (const bad of ["(", "[a-"]) {
+		const refusedAgain = h.rt.attach({ taskId: "mon-1", notifyOn: bad });
+		assert.equal(refusedAgain.isError, true, `attach with notifyOn ${JSON.stringify(bad)}: an error result`);
+		assert.match(refusedAgain.text, /^notifyOn must be a valid JavaScript regular expression/);
+	}
 	assert.equal(h.rt.watches.size, 0, "no watch was created");
 	assert.deepEqual(h.rt.jobs.get("mon-1")!.policy, before, "the stored policy is untouched");
 	await h.stopAll();

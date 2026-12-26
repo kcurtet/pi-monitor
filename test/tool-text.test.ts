@@ -85,7 +85,7 @@ test("#16: the quiet-policy text shows the effective regex — /tick/ and /tick/
 	assert.ok(description, "the glue's sources define NOTIFY_ON_TEXT");
 	assert.match(description, /`tick`, `\/tick\/` or `\/tick\/i`|tick, \/tick\/ or \/tick\/i/, `the three spellings, with the example: ${description}`);
 	assert.match(description, /i, m, s/, "the flags honoured");
-	assert.match(readFileSync(new URL("../index.ts", import.meta.url), "utf8"), /description:\s*NOTIFY_ON_TEXT,/, "the parameter carries it");
+	assert.match(sources, /notifyOn: Type\.Optional\(Type\.String\(\{ description: NOTIFY_ON_TEXT \}\)\)/, "the parameter carries it");
 	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
 	assert.match(readme, /`tick`, `\/tick\/` or `\/tick\/i`/, "README: the three spellings");
 	assert.match(readme, /`i`, `m`, `s`/, "README: the flags");

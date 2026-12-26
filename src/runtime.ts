@@ -24,11 +24,11 @@ import { formatFooter, type FooterJob } from "./footer.ts";
 import { JobRegistry, UNKNOWN_EXIT, watchEndReason, type JobExit, type JobKillReason, type JobRecord, type JobState } from "./jobs.ts";
 import { formatDetachedJobs, formatJobEnded, lastLines, tailLines } from "./notice.ts";
 import { logDirectory, type LogPaths } from "./paths.ts";
-import { DEFAULT_TTL_MS, isEventLine, resolveTtlMs, resolveWatchPolicy, type PolicyDefaults, type TtlParams, type WatchPolicy, type WatchPolicyParams } from "./policy.ts";
+import { DEFAULT_TTL_MS, InvalidNotifyOn, isEventLine, notifyOnText, resolveTtlMs, resolveWatchPolicy, type PolicyDefaults, type TtlParams, type WatchPolicy, type WatchPolicyParams } from "./policy.ts";
 import { detachedWatch, emptyRegistry, isPastTtl, merge, prunable, replayBlocked, replayLines, type RegistryFile } from "./registry-file.ts";
 import { createRegistryStore, type RegistryStore } from "./registry-store.ts";
 import { formatJobState, formatJobMonitorsLine, formatJobTail, formatMonitorList, formatWsLine, monitorListDetails, WatchRegistry } from "./registry.ts";
-import { formatAttachResult, formatStarted, formatStopped } from "./results.ts";
+import { formatAttachResult, formatInvalidNotifyOn, formatStarted, formatStopped } from "./results.ts";
 import { readLastLines } from "./tail.ts";
 import { createTaskIdAssigner } from "./task-id.ts";
 import { WatchCore, type WatchCoreOptions } from "./watch-core.ts";
@@ -69,11 +69,31 @@ export interface MonitorStopParams {
 	taskId: string;
 }
 
-/** What every tool answers: the text the model reads plus a structured payload. */
+/** What every tool answers: the text the model reads plus a structured payload; `isError` (set on a refused parameter) makes pi flag the result as an error while the details stay. */
 export interface OpResult<T = Record<string, unknown>> {
 	text: string;
 	details: T;
+	isError?: boolean;
 }
+
+/** The details of a refused `notifyOn` (`monitor` and `monitor_attach`): no task was touched. */
+export interface PolicyRefusal {
+	parameter: "notifyOn";
+	pattern: string;
+	reason: string;
+	/** `monitor_attach` only: the job it was about to re-watch. */
+	taskId?: string;
+	attached?: false;
+}
+
+/** A refused parameter as a tool answers it: the error result, `isError` set (built by `formatInvalidNotifyOn`, `./results.ts`). */
+export interface RefusalResult {
+	text: string;
+	details: PolicyRefusal;
+	isError: true;
+}
+
+const isRefusal = (value: WatchPolicy | RefusalResult): value is RefusalResult => "text" in value;
 
 interface Watch {
 	core: WatchCore;
@@ -124,7 +144,7 @@ export class MonitorRuntime {
 	}
 
 	/** `monitor`: start a job (or a ws watch) and its watch. */
-	start(params: MonitorStartParams): OpResult<{ taskId: string; kind: WatchCore["kind"]; source: "command" | "websocket"; timeoutMs: number; persistent: boolean; description: string; untilExit: boolean; stallMs?: number; notifyOn?: string; logs?: LogPaths; ttlMs?: number; expiresAt?: number }> {
+	start(params: MonitorStartParams): OpResult<{ taskId: string; kind: WatchCore["kind"]; source: "command" | "websocket"; timeoutMs: number; persistent: boolean; description: string; untilExit: boolean; stallMs?: number; notifyOn?: string; logs?: LogPaths; ttlMs?: number; expiresAt?: number } > {
 		const hasCmd = params.command !== undefined;
 		const hasWs = params.ws !== undefined;
 		if (hasCmd === hasWs) throw new Error("Provide exactly one of `command` or `ws`.");
@@ -132,9 +152,10 @@ export class MonitorRuntime {
 		this.refresh(); // ids come from the merged registry: a job another session started is never overwritten by a colliding id
 		// The TTL is the job's, fixed at birth (an invalid one throws here, before anything is started); the watch deadline never outlives it (spec R4).
 		const ttlMs = hasCmd ? resolveTtlMs(params.ttl_ms) : undefined;
-		const resolved = resolveWatchPolicy(params, ttlMs === undefined ? this.policy : { ...this.policy, maxMs: ttlMs });
-		// stallMs promises a stalled notice about a job; a ws watch has no job and ignores it — its effective policy drops it, and the text and details follow.
-		const policy = hasCmd ? resolved : { ...resolved, stallMs: 0 };
+		// An invalid notifyOn is an error result, before anything is started (issue #16).
+		const resolved = this.policyOrRefusal(params, ttlMs === undefined ? this.policy : { ...this.policy, maxMs: ttlMs }, "Nothing was started.");
+		if (isRefusal(resolved)) return this.refusal(resolved);
+		const policy = hasCmd ? resolved : { ...resolved, stallMs: 0 }; // stallMs promises a stalled job: a ws watch has none and ignores it, so its effective policy drops it, and the text and details follow
 		const id = this.freshId();
 		const watch = hasCmd ? this.startBash(id, params.command!, params.description, policy, ttlMs!) : this.startWs(id, params.ws!, params.description, policy);
 		const logs = watch.bash?.logs;
@@ -154,7 +175,7 @@ export class MonitorRuntime {
 				description: params.description,
 				untilExit: policy.untilExit,
 				...(watch.bash ? { stallMs: policy.stallMs } : {}),
-				...(policy.notifyOn ? { notifyOn: policy.notifyOn.source } : {}),
+				...(policy.notifyOn ? { notifyOn: notifyOnText(policy.notifyOn) } : {}),
 				...(logs ? { logs } : {}),
 				...(job?.ttlMs !== undefined ? { ttlMs: job.ttlMs, expiresAt: expiresAtMs(job) } : {}),
 			},
@@ -166,7 +187,7 @@ export class MonitorRuntime {
 	 * active watch (one per job) and an ended job (its exit and last lines
 	 * instead) are answers, not throws.
 	 */
-	attach(params: MonitorAttachParams): OpResult<{ taskId: string; attached: boolean; blocked: boolean; stalled: boolean; question?: string; policyRestored?: boolean; timeoutMs?: number; persistent?: boolean; untilExit?: boolean; stallMs?: number; notifyOn?: string; state?: JobState; exit?: JobExit | null }> {
+	attach(params: MonitorAttachParams): OpResult<{ taskId: string; attached: boolean; blocked: boolean; stalled: boolean; question?: string; policyRestored?: boolean; timeoutMs?: number; persistent?: boolean; untilExit?: boolean; stallMs?: number; notifyOn?: string; state?: JobState; exit?: JobExit | null } > {
 		const { taskId } = params;
 		this.refresh();
 		const job = this.jobs.get(taskId);
@@ -184,7 +205,10 @@ export class MonitorRuntime {
 			return { text: `${taskId} (${job.description}) already has an active watch — one watch per job. Its notices keep arriving; monitor_stop it first if you want a watch with another policy.`, details: { taskId, attached: false, blocked: job.blocked.blocked, stalled: this.isStalled(job) } };
 		}
 		const restore = !hasPolicyParams(params);
-		const policy = restore ? job.policy : resolveWatchPolicy(params, this.policy); // an invalid notifyOn throws here, before the watch exists
+		// An invalid notifyOn is an error result, before the watch exists (issue #16): the job's policy is left as it was.
+		const resolved = restore ? job.policy : this.policyOrRefusal(params, this.policy, `No watch was created for ${taskId}; its policy is untouched.`);
+		if (isRefusal(resolved)) return this.refusal(resolved, { taskId, attached: false });
+		const policy = resolved;
 		this.jobs.setPolicy(taskId, policy, this.now);
 		const watch = watchBashJob({
 			job: handle,
@@ -204,8 +228,27 @@ export class MonitorRuntime {
 		const blocked = job.blocked.blocked ? job.blocked.question : undefined;
 		return {
 			text: formatAttachResult({ id: taskId, description: job.description, policy, runningMs: this.now - job.startedAt, blocked }),
-			details: { taskId, attached: true, blocked: blocked !== undefined, stalled: this.isStalled(job), ...(blocked !== undefined ? { question: blocked } : {}), policyRestored: restore, timeoutMs: policy.timeoutMs, persistent: policy.persistent, untilExit: policy.untilExit, stallMs: policy.stallMs, ...(policy.notifyOn ? { notifyOn: policy.notifyOn.source } : {}) },
+			details: { taskId, attached: true, blocked: blocked !== undefined, stalled: this.isStalled(job), ...(blocked !== undefined ? { question: blocked } : {}), policyRestored: restore, timeoutMs: policy.timeoutMs, persistent: policy.persistent, untilExit: policy.untilExit, stallMs: policy.stallMs, ...(policy.notifyOn ? { notifyOn: notifyOnText(policy.notifyOn) } : {}) },
 		};
+	}
+
+	/** The watch policy of a call, or the error result the tool answers when its `notifyOn` does not compile (anything else a parameter throws stays a throw). */
+	private policyOrRefusal(params: WatchPolicyParams, defaults: PolicyDefaults, consequence: string): WatchPolicy | RefusalResult {
+		try {
+			return resolveWatchPolicy(params, defaults);
+		} catch (err) {
+			if (err instanceof InvalidNotifyOn) return formatInvalidNotifyOn(err, consequence);
+			throw err;
+		}
+	}
+
+	/**
+	 * The refusal as an answer of either tool: `isError` is what tells it apart (pi flags the
+	 * result, scripts read `parameter` / `pattern` / `reason`), so the tools' return types keep
+	 * their success shape and the refusal's details are typed `never` here to pass for it.
+	 */
+	private refusal(refusal: RefusalResult, extra: Partial<PolicyRefusal> = {}): OpResult<never> {
+		return { ...refusal, details: { ...refusal.details, ...extra } as never };
 	}
 
 	/** `monitor_stop`: kill the job's group and end its watch silently; `"all"` = everything running. */
