@@ -257,3 +257,12 @@ test("README: /new, /resume and /fork are documented as session switches — the
 	assert.match(section, /a job you start after the switch is recorded in `jobs\.json` like any other \(running, then `exited` or `killed\(ttl\)`; its TTL timer is armed\)/);
 	assert.match(section, /nothing of it is delivered to the new session/);
 });
+
+test("glue source: no module-scope `pi` — each factory call builds its runtime with a deliver that closes over its own session's `pi`", () => {
+	// A module-scope `pi` that the factory reassigns lets a runtime deliver into whichever session ran the factory last;
+	// a shut-down runtime delivers nothing, so only the source can pin that the old one never *could* reach the new session.
+	const glue = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
+	assert.doesNotMatch(glue, /^let pi\b/m, "no module-scope `let pi` for the factory to reassign");
+	assert.doesNotMatch(glue, /^const pi\b/m, "no module-scope `const pi`");
+	assert.match(glue, /export default function monitorExtension\(pi: ExtensionAPI\) \{[\s\S]*?new MonitorRuntime\(\{ deliver: \(notice\) => notify\(pi, notice\)/, "the runtime's deliver closes over the factory's own parameter");
+});
