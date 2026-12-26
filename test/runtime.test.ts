@@ -194,7 +194,7 @@ test("AC (e): persistent: true → no deadline notice when the (short, injected)
 	assert.equal(groupAlive(pgid), true);
 	assert.equal(h.rt.jobs.get("mon-1")!.state, "running");
 	assert.match(h.rt.list().text, /, watch attached$/);
-	assert.deepEqual(h.rt.jobs.get("mon-1")!.policy, { timeoutMs: 0, persistent: true });
+	assert.deepEqual(h.rt.jobs.get("mon-1")!.policy, { timeoutMs: 0, persistent: true, notifyOn: undefined, untilExit: false, stallMs: 0 }, "no quiet parameter given → the defaults");
 
 	h.rt.stop({ taskId: "mon-1" });
 	await waitGroupGone(pgid, 2_000);
@@ -232,7 +232,7 @@ test("monitor_attach: an unknown id is an error text; the job's last policy is r
 
 	h.start("sleep 30", { timeout_ms: 600 });
 	await waitFor(() => h.finals()[0], "the deadline notice");
-	assert.deepEqual(h.rt.jobs.get("mon-1")!.policy, { timeoutMs: 600, persistent: false });
+	assert.deepEqual(h.rt.jobs.get("mon-1")!.policy, { timeoutMs: 600, persistent: false, notifyOn: undefined, untilExit: false, stallMs: 0 });
 	const restored = h.rt.attach({ taskId: "mon-1" }); // no policy parameters
 	assert.equal(restored.details.attached, true);
 	assert.equal(restored.details.policyRestored, true);

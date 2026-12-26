@@ -15,7 +15,7 @@ import { formatFooter, type FooterJob } from "./footer.ts";
 import { JobRegistry, watchEndReason, type JobExit, type JobRecord, type JobState } from "./jobs.ts";
 import { formatJobEnded, lastLines, tailLines } from "./notice.ts";
 import type { LogPaths } from "./paths.ts";
-import { resolveWatchPolicy, type PolicyDefaults, type WatchPolicy, type WatchPolicyParams } from "./policy.ts";
+import { isEventLine, resolveWatchPolicy, type PolicyDefaults, type WatchPolicy, type WatchPolicyParams } from "./policy.ts";
 import { formatJobState, formatJobMonitorsLine, formatJobTail, formatMonitorList, formatWsLine, monitorListDetails, WatchRegistry } from "./registry.ts";
 import { formatAttachResult, formatStarted, formatStopped } from "./results.ts";
 import { readLastLines } from "./tail.ts";
@@ -87,7 +87,7 @@ export class MonitorRuntime {
 	}
 
 	/** `monitor`: start a job (or a ws watch) and its watch. */
-	start(params: MonitorStartParams): OpResult<{ taskId: string; kind: WatchCore["kind"]; source: "command" | "websocket"; timeoutMs: number; persistent: boolean; description: string; logs?: LogPaths }> {
+	start(params: MonitorStartParams): OpResult<{ taskId: string; kind: WatchCore["kind"]; source: "command" | "websocket"; timeoutMs: number; persistent: boolean; description: string; untilExit: boolean; stallMs: number; notifyOn?: string; logs?: LogPaths }> {
 		const hasCmd = params.command !== undefined;
 		const hasWs = params.ws !== undefined;
 		if (hasCmd === hasWs) throw new Error("Provide exactly one of `command` or `ws`.");
@@ -99,7 +99,18 @@ export class MonitorRuntime {
 		if (this.jobs.get(id)) this.options.onJobsChanged?.();
 		return {
 			text: formatStarted({ id, description: params.description, kind: params.command !== undefined ? "command" : "websocket", policy, logs }),
-			details: { taskId: id, kind: watch.core.kind, source: params.command !== undefined ? "command" : "websocket", timeoutMs: policy.timeoutMs, persistent: policy.persistent, description: params.description, ...(logs ? { logs } : {}) },
+			details: {
+				taskId: id,
+				kind: watch.core.kind,
+				source: params.command !== undefined ? "command" : "websocket",
+				timeoutMs: policy.timeoutMs,
+				persistent: policy.persistent,
+				description: params.description,
+				untilExit: policy.untilExit,
+				stallMs: policy.stallMs,
+				...(policy.notifyOn ? { notifyOn: policy.notifyOn.source } : {}),
+				...(logs ? { logs } : {}),
+			},
 		};
 	}
 
@@ -108,7 +119,7 @@ export class MonitorRuntime {
 	 * active watch (one per job) and an ended job (its exit and last lines
 	 * instead) are answers, not throws.
 	 */
-	attach(params: MonitorAttachParams): OpResult<{ taskId: string; attached: boolean; blocked: boolean; question?: string; policyRestored?: boolean; timeoutMs?: number; persistent?: boolean; state?: JobState; exit?: JobExit | null }> {
+	attach(params: MonitorAttachParams): OpResult<{ taskId: string; attached: boolean; blocked: boolean; question?: string; policyRestored?: boolean; timeoutMs?: number; persistent?: boolean; untilExit?: boolean; stallMs?: number; notifyOn?: string; state?: JobState; exit?: JobExit | null }> {
 		const { taskId } = params;
 		const job = this.jobs.get(taskId);
 		const handle = this.handles.get(taskId);
@@ -122,8 +133,8 @@ export class MonitorRuntime {
 		if (this.watches.get(taskId)) {
 			return { text: `${taskId} (${job.description}) already has an active watch — one watch per job. Its notices keep arriving; monitor_stop it first if you want a watch with another policy.`, details: { taskId, attached: false, blocked: job.blocked.blocked } };
 		}
-		const restore = params.timeout_ms === undefined && params.persistent === undefined;
-		const policy = restore ? job.policy : resolveWatchPolicy(params, this.policy);
+		const restore = !hasPolicyParams(params);
+		const policy = restore ? job.policy : resolveWatchPolicy(params, this.policy); // an invalid notifyOn throws here, before the watch exists
 		this.jobs.setPolicy(taskId, policy);
 		const watch = watchBashJob({
 			job: handle,
@@ -131,6 +142,7 @@ export class MonitorRuntime {
 			description: job.description,
 			timeoutMs: policy.timeoutMs,
 			flushMs: this.options.flushMs,
+			quiet: policy,
 			deliver: this.options.deliver,
 			onEnded: (core) => this.onEnded(core),
 		});
@@ -139,7 +151,7 @@ export class MonitorRuntime {
 		const blocked = job.blocked.blocked ? job.blocked.question : undefined;
 		return {
 			text: formatAttachResult({ id: taskId, description: job.description, policy, runningMs: this.now - job.startedAt, blocked }),
-			details: { taskId, attached: true, blocked: blocked !== undefined, ...(blocked !== undefined ? { question: blocked } : {}), policyRestored: restore, timeoutMs: policy.timeoutMs, persistent: policy.persistent },
+			details: { taskId, attached: true, blocked: blocked !== undefined, ...(blocked !== undefined ? { question: blocked } : {}), policyRestored: restore, timeoutMs: policy.timeoutMs, persistent: policy.persistent, untilExit: policy.untilExit, stallMs: policy.stallMs, ...(policy.notifyOn ? { notifyOn: policy.notifyOn.source } : {}) },
 		};
 	}
 
@@ -235,6 +247,7 @@ export class MonitorRuntime {
 			logDirectory: this.options.logDirectory,
 			pollMs: this.options.pollMs,
 			flushMs: this.options.flushMs,
+			quiet: policy,
 			escalateMs: this.options.escalateMs,
 			deliver: this.options.deliver,
 			onEnded: (core) => this.onEnded(core),
@@ -273,7 +286,7 @@ export class MonitorRuntime {
 		ws.addEventListener("message", (ev) => {
 			const text = typeof ev.data === "string" ? ev.data : "[binary frame]";
 			for (const line of text.split("\n")) {
-				if (line.trim()) core.push(line);
+				if (line.trim() && isEventLine(policy, line)) core.push(line);
 			}
 		});
 		ws.addEventListener("close", () => core.finalize("socket closed"));
@@ -326,6 +339,11 @@ export class MonitorRuntime {
 		closeSocket(watch.ws);
 		watch.core.dispose(reason);
 	}
+}
+
+/** Whether any policy parameter was given (then the whole policy comes from the call; none → the job's last policy is restored). */
+function hasPolicyParams(params: WatchPolicyParams): boolean {
+	return params.timeout_ms !== undefined || params.persistent !== undefined || params.notifyOn !== undefined || params.untilExit !== undefined || params.stallMs !== undefined;
 }
 
 function closeSocket(ws: WebSocket | undefined): void {

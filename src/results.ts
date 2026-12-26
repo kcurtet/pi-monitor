@@ -53,12 +53,21 @@ export function formatWatchExpiry(policy: WatchPolicy, noun: "job" | "source" = 
 	return `watch ends in ${seconds(policy.timeoutMs)}s unless the ${noun} exits first — the job itself keeps running`;
 }
 
-export function formatStarted(view: { id: string; description: string; kind: "command" | "websocket"; policy: WatchPolicy; logs: LogPaths | undefined }): string {	const expiry = view.policy.persistent ? formatWatchExpiry(view.policy) : formatWatchExpiry(view.policy, view.kind === "command" ? "job" : "source");
+export function formatStarted(view: { id: string; description: string; kind: "command" | "websocket"; policy: WatchPolicy; logs: LogPaths | undefined }): string {
+	const expiry = view.policy.persistent ? formatWatchExpiry(view.policy) : formatWatchExpiry(view.policy, view.kind === "command" ? "job" : "source");
 	const logs = view.logs ? ` Logs: ${view.logs.stdout} (stderr: ${view.logs.stderr}).` : "";
-	return (
-		`Monitor started (task ${view.id}, ${view.kind}, ${expiry}).${logs} ` +
-		"You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply."
-	);
+	const what = view.policy.untilExit
+		? "You will be notified when it exits, at the deadline, and if it blocks or stalls — not on each event (untilExit). Keep working — do not poll or sleep. A notice may arrive while you are waiting for the user — it is not their reply."
+		: "You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply.";
+	return `Monitor started (task ${view.id}, ${view.kind}, ${expiry}).${logs} ${what}${formatQuietPolicy(view.policy)}`;
+}
+
+/** The quiet parameters the call set, as the result states them (nothing when none was). */
+export function formatQuietPolicy(policy: WatchPolicy): string {
+	const parts: string[] = [];
+	if (policy.notifyOn) parts.push(`Only lines matching ${policy.notifyOn} become events (everything still goes to the log files).`);
+	if (policy.stallMs > 0) parts.push(`If the job prints nothing for ${seconds(policy.stallMs)}s you get a stalled notice (the job is never killed for it).`);
+	return parts.length === 0 ? "" : ` ${parts.join(" ")}`;
 }
 
 function cap(text: string): string {
@@ -68,10 +77,10 @@ function cap(text: string): string {
 /** `monitor_attach` on a running job; `blocked` (the marker's question) adds that the job is blocked, with the instruction in short. */
 export function formatAttachResult(view: { id: string; description: string; policy: WatchPolicy; runningMs: number; blocked?: string }): string {
 	const blocked = view.blocked === undefined ? "" : ` The job is blocked: ${questionText(view.blocked)}. ${BLOCKED_SHORT}`;
-	return (
-		`Attached to job ${view.id} (${view.description}, running ${seconds(view.runningMs)}s): its new output from now on is delivered as events (nothing is replayed — read the log files for earlier output), then one notice when it exits. ` +
-		`${cap(formatWatchExpiry(view.policy))}. Keep working — do not poll or sleep.${blocked}`
-	);
+	const events = view.policy.untilExit
+		? "its new output is not delivered as events (untilExit): you get the notice when it exits, at the deadline, and if it blocks or stalls"
+		: "its new output from now on is delivered as events (nothing is replayed — read the log files for earlier output), then one notice when it exits";
+	return `Attached to job ${view.id} (${view.description}, running ${seconds(view.runningMs)}s): ${events}. ${cap(formatWatchExpiry(view.policy))}. Keep working — do not poll or sleep.${formatQuietPolicy(view.policy)}${blocked}`;
 }
 
 export function formatStopped(view: { id: string; description: string; kind: "job" | "ws" }): string {

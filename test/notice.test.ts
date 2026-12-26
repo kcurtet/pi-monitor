@@ -172,22 +172,22 @@ test("AC (c) monitor_attach on an ended job: the result carries the exit and the
 });
 
 test("tool result text: monitor started (id, logs, expiry), attached (policy, nothing replayed), stopped", () => {
-	const started = formatStarted({ id: "mon-1", description: "d", kind: "command", policy: { timeoutMs: 60_000, persistent: false }, logs: logPaths("/logs", "mon-1") });
+	const started = formatStarted({ id: "mon-1", description: "d", kind: "command", policy: { timeoutMs: 60_000, persistent: false, notifyOn: undefined, untilExit: false, stallMs: 0 }, logs: logPaths("/logs", "mon-1") });
 	assert.equal(
 		started,
 		"Monitor started (task mon-1, command, watch ends in 60s unless the job exits first — the job itself keeps running). Logs: /logs/mon-1.stdout.log (stderr: /logs/mon-1.stderr.log). " +
 		"You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply.",
 	);
-	const persistent = formatStarted({ id: "mon-2", description: "d", kind: "websocket", policy: { timeoutMs: 0, persistent: true }, logs: undefined });
+	const persistent = formatStarted({ id: "mon-2", description: "d", kind: "websocket", policy: { timeoutMs: 0, persistent: true, notifyOn: undefined, untilExit: false, stallMs: 0 }, logs: undefined });
 	assert.ok(persistent.startsWith("Monitor started (task mon-2, websocket, persistent — runs until monitor_stop or session end). "), persistent);
 
-	const attached = formatAttachResult({ id: "mon-1", description: "d", policy: { timeoutMs: 60_000, persistent: false }, runningMs: 12_000 });
+	const attached = formatAttachResult({ id: "mon-1", description: "d", policy: { timeoutMs: 60_000, persistent: false, notifyOn: undefined, untilExit: false, stallMs: 0 }, runningMs: 12_000 });
 	assert.equal(
 		attached,
 		"Attached to job mon-1 (d, running 12s): its new output from now on is delivered as events (nothing is replayed — read the log files for earlier output), then one notice when it exits. " +
 		"Watch ends in 60s unless the job exits first — the job itself keeps running. Keep working — do not poll or sleep.",
 	);
-	const blocked = formatAttachResult({ id: "mon-1", description: "d", policy: { timeoutMs: 60_000, persistent: false }, runningMs: 12_000, blocked: "Deploy to prod? [y/n]" });
+	const blocked = formatAttachResult({ id: "mon-1", description: "d", policy: { timeoutMs: 60_000, persistent: false, notifyOn: undefined, untilExit: false, stallMs: 0 }, runningMs: 12_000, blocked: "Deploy to prod? [y/n]" });
 	assert.equal(
 		blocked,
 		attached +

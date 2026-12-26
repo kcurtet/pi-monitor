@@ -13,12 +13,16 @@
  * Notice lines: stdout lines as written; stderr lines prefixed `[stderr] `
  * (the tag is applied here, where the two streams are merged into one). A
  * `::monitor-blocked::` marker line is never dropped by the overflow cap.
+ *
+ * Quiet policy (`./policy.ts`): with `notifyOn`, only the lines matching it
+ * (the raw line, before the tag) become events — the log files keep them all.
  */
 
 import { startBashJob, type BashJob, type JobStream } from "./bash-job.ts";
 import { markerQuestion } from "./blocked.ts";
 import { exitReason } from "./notice.ts";
 import type { LogPaths } from "./paths.ts";
+import { isEventLine, type QuietPolicy } from "./policy.ts";
 import { WatchCore, type WatchCoreOptions } from "./watch-core.ts";
 
 export const STDERR_TAG = "[stderr]";
@@ -37,6 +41,8 @@ export interface BashWatchOptions {
 	pollMs?: number;
 	/** Events batching interval (default `FLUSH_INTERVAL_MS`). */
 	flushMs?: number;
+	/** The quiet part of the watch policy (`notifyOn`); absent = every line is an event. */
+	quiet?: QuietPolicy;
 	/** SIGKILL follows SIGTERM after this long (default `KILL_ESCALATE_MS`). */
 	escalateMs?: number;
 	deliver: WatchCoreOptions["deliver"];
@@ -53,6 +59,8 @@ export interface BashWatchAttachOptions {
 	timeoutMs: number;
 	/** Events batching interval (default `FLUSH_INTERVAL_MS`). */
 	flushMs?: number;
+	/** The quiet part of the watch policy (`notifyOn`); absent = every line is an event. */
+	quiet?: QuietPolicy;
 	deliver: WatchCoreOptions["deliver"];
 	onEnded?: WatchCoreOptions["onEnded"];
 }
@@ -93,6 +101,7 @@ export function createBashWatch(options: BashWatchOptions): BashWatch {
 		description: options.description,
 		timeoutMs: options.timeoutMs,
 		flushMs: options.flushMs,
+		quiet: options.quiet,
 		deliver: options.deliver,
 		onEnded: options.onEnded,
 	});
@@ -107,12 +116,15 @@ export function createBashWatch(options: BashWatchOptions): BashWatch {
  */
 export function watchBashJob(options: BashWatchAttachOptions): BashWatch {
 	const { job } = options;
+	const quiet = options.quiet;
 	const logs = job.logs;
 	let unsubscribeExit: (() => void) | undefined;
 	let unsubscribeLines: (() => void) | undefined;
 
 	function pushLine(line: string, stream: JobStream): void {
-		if (line.trim()) core.push(stream === "stderr" ? `${STDERR_TAG} ${line}` : line, markerQuestion(line) !== undefined);
+		if (!line.trim()) return;
+		if (quiet && !isEventLine(quiet, line)) return; // not an event under the policy; it is on disk all the same
+		core.push(stream === "stderr" ? `${STDERR_TAG} ${line}` : line, markerQuestion(line) !== undefined);
 	}
 
 	const core = new WatchCore({

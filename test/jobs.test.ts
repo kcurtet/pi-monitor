@@ -22,7 +22,7 @@ function record(id: string, overrides: Partial<JobRecord> = {}): JobRecord {
 		exit: undefined,
 		endedAt: undefined,
 		logs: logPaths("/tmp/pi-monitor", id),
-		policy: { timeoutMs: DEFAULT_TIMEOUT_MS, persistent: false },
+		policy: { timeoutMs: DEFAULT_TIMEOUT_MS, persistent: false, notifyOn: undefined, untilExit: false, stallMs: 0 },
 		blocked: notBlocked(),
 		watch: { status: "attached" },
 		...overrides,
@@ -78,9 +78,10 @@ test("job registry: only monitor_stop kills — a killed job stays killed when t
 test("policy: persistent has no deadline; the default is 10 min and the maximum is 24 h", () => {
 	assert.equal(DEFAULT_TIMEOUT_MS, 600_000);
 	assert.equal(MAX_TIMEOUT_MS, 86_400_000);
-	assert.deepEqual(resolveWatchPolicy({}), { timeoutMs: DEFAULT_TIMEOUT_MS, persistent: false });
-	assert.deepEqual(resolveWatchPolicy({ persistent: true, timeout_ms: 5_000 }), { timeoutMs: 0, persistent: true });
-	assert.deepEqual(resolveWatchPolicy({ timeout_ms: 5_000 }), { timeoutMs: 5_000, persistent: false });
+	const plain = (timeoutMs: number, persistent = false) => ({ timeoutMs, persistent, notifyOn: undefined, untilExit: false, stallMs: 0 }); // no quiet parameter given
+	assert.deepEqual(resolveWatchPolicy({}), plain(DEFAULT_TIMEOUT_MS));
+	assert.deepEqual(resolveWatchPolicy({ persistent: true, timeout_ms: 5_000 }), plain(0, true));
+	assert.deepEqual(resolveWatchPolicy({ timeout_ms: 5_000 }), plain(5_000));
 	assert.equal(resolveWatchPolicy({ timeout_ms: MAX_TIMEOUT_MS * 2 }).timeoutMs, MAX_TIMEOUT_MS, "clamped to the maximum");
 	assert.equal(resolveWatchPolicy({ timeout_ms: 2_000 }, { defaultMs: 500 }).timeoutMs, 2_000);
 	assert.equal(resolveWatchPolicy({}, { defaultMs: 500 }).timeoutMs, 500, "the default is injectable (tests)");
