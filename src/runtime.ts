@@ -290,7 +290,8 @@ export class MonitorRuntime {
 	}
 
 	private startWs(id: string, url: string, description: string, policy: WatchPolicy): Watch {
-		const core = new WatchCore({ id, description, kind: "ws", flushMs: this.options.flushMs, maxWaitMs: this.options.maxWaitMs, deliver: this.options.deliver, onEnded: (watch) => this.onEnded(watch) });
+		// The same quiet policy as a job's watch, minus stallMs: there is no job to be silent (no flag, no footer entry, no attach).
+		const core = new WatchCore({ id, description, kind: "ws", flushMs: this.options.flushMs, maxWaitMs: this.options.maxWaitMs, untilExit: policy.untilExit, deliver: this.options.deliver, onEnded: (watch) => this.onEnded(watch) });
 		const ws = new WebSocket(url);
 		ws.addEventListener("message", (ev) => {
 			const text = typeof ev.data === "string" ? ev.data : "[binary frame]";
