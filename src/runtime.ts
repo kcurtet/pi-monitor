@@ -329,7 +329,9 @@ export class MonitorRuntime {
 		const merged = merge(disk ?? emptyRegistry(), this.file());
 		this.lastShutdownAt = merged.lastShutdownAt;
 		this.counter = Math.max(this.counter, merged.nextId - 1);
-		this.jobs.replaceAll(merged.jobs.map((job) => ({ ...job, watch: detachedWatch(job.watch), updatedAt: job.watch.status === "attached" ? now : job.updatedAt })));
+		// A loaded `attached` watch belongs to a runtime that is gone: it reads `detached` from here on. The stamp is
+		// left alone on purpose — a live session watching that job keeps its own view (a tie in the merge favours memory).
+		this.jobs.replaceAll(merged.jobs.map((job) => ({ ...job, watch: detachedWatch(job.watch) })));
 		for (const job of this.jobs.list()) {
 			if (job.state !== "running") continue;
 			if (!groupAlive(job.pgid)) {
