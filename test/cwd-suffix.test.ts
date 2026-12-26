@@ -134,9 +134,10 @@ test("AC (g) stop and attach texts: a job of another directory is named `mon-2 [
 test("AC (e): from the session in A, monitor_list and /monitors end the line of B's job with ` · [~/dev/b]` (on /monitors after the log paths) and leave A's job as it is; from B the suffix is on mon-1; /monitors <id> always says `cwd:`", { timeout: 20_000 }, async () => {
 	const { a, b, stepB } = twoSessions();
 	const list = a.rt.list().text.split("\n");
-	assert.equal(list.length, 2);
+	assert.equal(list.length, 3, "two job lines, then the note a listing ends with when it holds a running job of another session");
 	assert.match(list[0], /^- mon-1 \[bash\] test — running \d+s, watch attached$/, "the session's own job: no suffix");
 	assert.match(list[1], /^- mon-2 \[bash\] build — running \d+s, watch attached · \[~\/dev\/b\]$/, "the job of B, as the session in A sees it");
+	assert.match(list[2], /^A job of another pi session .*checked when listed/);
 	const logs = (id: string) => `${esc(logPaths(a.dir, id).stdout)} · ${esc(logPaths(a.dir, id).stderr)}`;
 	const lines = a.rt.lines();
 	assert.match(lines[0], new RegExp(`^- mon-1 \\[bash\\] test — running \\d+s, watch attached · 0 events · ${logs("mon-1")}$`));

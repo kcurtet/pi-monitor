@@ -185,12 +185,13 @@ test("AC (i): two pi sessions share the registry — one lists the other's runni
 	const pgid1 = h1.rt.jobs.get("mon-1")!.pgid;
 	const h2 = second(h1);
 	h2.rt.reconcile();
-	assert.match(h2.rt.list().text, /^- mon-1 \[bash\] from one — running \d+s, watch ended\(detached\)$/);
+	// The listing ends with the note: it holds a running job this runtime has no handle for (session one's).
+	assert.match(h2.rt.list().text, /^- mon-1 \[bash\] from one — running \d+s, watch ended\(detached\)\nA job of another pi session [^\n]*checked when listed[^\n]*$/);
 	const started2 = h2.start("sleep 30", { description: "from two", persistent: true });
 	assert.equal(started2.details.taskId, "mon-2", "the second session's ids continue after the registry's");
 	const pgid2 = h2.rt.jobs.get("mon-2")!.pgid;
 	// The watch status is the last writer's: mon-1 is attached in session one, mon-2 in session two.
-	assert.match(h1.rt.list().text, /^- mon-1 \[bash\] from one — running \d+s, watch attached\n- mon-2 \[bash\] from two — running \d+s, watch attached$/, "session one sees session two's job (reload + merge before listing)");
+	assert.match(h1.rt.list().text, /^- mon-1 \[bash\] from one — running \d+s, watch attached\n- mon-2 \[bash\] from two — running \d+s, watch attached\nA job of another pi session [^\n]*checked when listed[^\n]*$/, "session one sees session two's job (reload + merge before listing), then the note (mon-2 is not its own)");
 	// One watch per job *per session*: the other session's agent can attach to a job this session watches (each agent gets its own notices).
 	assert.equal(h1.rt.attach({ taskId: "mon-2" }).details.attached, true, "a job another session started is attachable from here");
 	h2.rt.stop({ taskId: "mon-1" }); // from the session that did not start it
@@ -226,7 +227,7 @@ test("reconcile: the blocked marker is replayed from the last lines (a marker wi
 	const footer = formatFooter(h2.rt.footerJobs().jobs, Date.now())!;
 	assert.match(footer.text, /⛔ mon-1 blocked \d+s/);
 	assert.doesNotMatch(footer.text, /mon-2/, "an outcome of an earlier runtime is not this session's footer business (the job is still in monitor_list)");
-	assert.match(h2.rt.list().text, /^- mon-1 \[bash\] blocked — running \d+s, blocked: Deploy\?, watch ended\(detached\)\n- mon-2 \[bash\] ended in one — exit 0 after \d+s, watch ended\(exit\)$/);
+	assert.match(h2.rt.list().text, /^- mon-1 \[bash\] blocked — running \d+s, blocked: Deploy\?, watch ended\(detached\)\n- mon-2 \[bash\] ended in one — exit 0 after \d+s, watch ended\(exit\)\nA job of another pi session [^\n]*checked when listed[^\n]*$/);
 	await h2.stopAll();
 });
 

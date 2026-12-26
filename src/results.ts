@@ -72,7 +72,16 @@ export const MONITOR_ATTACH_DESCRIPTION =
 	"Watch again a job of the registry (same taskId) — one this session started, or one still running from an earlier pi session or another pi sharing the registry: its new output from now on is delivered as events (nothing is replayed — the log files hold the earlier output), one notice when it exits, and the watch ends at its deadline like a fresh one. " +
 	"It takes the same policy parameters as monitor — timeout_ms, persistent, notifyOn, untilExit, stallMs; with none of them it restores the job's last watch policy, and with any of them the others take their defaults. " +
 	"A job that is blocked (it printed `::monitor-blocked:: <question>` and is waiting for a person) is reported as such in the result, with its question. " +
+	"A job of another session, or of an earlier one, is checked when it is listed (`monitor_list`, `/monitors`) or attached: one whose process is already gone is recorded `exited` with `exit unknown` — it ended while nobody watched — and answered as ended. " +
 	"A job that already ended is answered with its exit info and the last lines of its logs, and no watch is created; a job with an active watch cannot get a second one.";
+
+/**
+ * The line `monitor_list` ends with when the listing checked a job of
+ * another session (or of an earlier one) — one this runtime holds no handle
+ * for: the listing itself is what refreshed it, so a `running` read there is
+ * true now, and `exit unknown` is a job that ended unwatched, not a bug.
+ */
+export const MONITOR_LIST_NOTE = "A job of another pi session (or of an earlier one) is checked when listed and when attached: `running` means its process is alive now; one that ended while nobody watched is recorded `exit unknown` (nobody saw it end).";
 
 /** `…watch ends in 60s unless the job exits first — the job itself keeps running` / `…persistent — …`. */
 export function formatWatchExpiry(policy: WatchPolicy, noun: "job" | "source" = "job"): string {

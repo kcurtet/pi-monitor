@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { MONITOR_ATTACH_DESCRIPTION, MONITOR_DESCRIPTION, MONITOR_GUIDELINES, formatQuietPolicy } from "../src/results.ts";
+import { MONITOR_ATTACH_DESCRIPTION, MONITOR_DESCRIPTION, MONITOR_GUIDELINES, MONITOR_LIST_NOTE, formatQuietPolicy } from "../src/results.ts";
 import { resolveWatchPolicy } from "../src/policy.ts";
 
 /**
@@ -34,6 +34,16 @@ test("the blocked-protocol guidelines name the tool they refer to (pi appends th
 test("monitor_attach's description says a blocked job is reported as such", () => {
 	assert.match(MONITOR_ATTACH_DESCRIPTION, /blocked/);
 	assert.match(MONITOR_ATTACH_DESCRIPTION, /::monitor-blocked::|question/);
+});
+
+test("the note monitor_list ends with is one line, this text: a job of another session is checked when listed and when attached, and `exit unknown` is a job that ended unwatched", () => {
+	assert.equal(MONITOR_LIST_NOTE, "A job of another pi session (or of an earlier one) is checked when listed and when attached: `running` means its process is alive now; one that ended while nobody watched is recorded `exit unknown` (nobody saw it end).");
+	assert.ok(!MONITOR_LIST_NOTE.includes("\n"), "one line");
+});
+
+test("monitor_attach's description says a job of another session is checked when it is listed or attached (a stale `running` is not a bug: one whose process is gone is recorded `exit unknown`)", () => {
+	assert.match(MONITOR_ATTACH_DESCRIPTION, /checked when it is listed[^.]*or attached/);
+	assert.match(MONITOR_ATTACH_DESCRIPTION, /exit unknown/);
 });
 
 test("the glue registers exactly these strings (index.ts cannot be imported here: it loads pi)", () => {
