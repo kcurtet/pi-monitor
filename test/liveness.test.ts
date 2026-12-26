@@ -95,6 +95,22 @@ test("once, not on every call after that: the recorded job is not checked again 
 	assert.deepEqual([job.endedAt, job.updatedAt], stamps, "the outcome is not re-stamped");
 });
 
+test("the owner's exit code survives another session's tick: B holds the handle and records `exit 0`, A (no handle, stale `running`) finds the job dead on its footer tick — it must not overwrite the code with `unknown`", { timeout: 20_000 }, async () => {
+	const b = harness();
+	b.start("sleep 0.5", { description: "owned", persistent: true }); // mon-1: B's handle
+	const pgid = b.rt.jobs.get("mon-1")!.pgid;
+	const a = second(b);
+	a.rt.reconcile(); // A's memory: running, no handle — and no reload after this
+	assert.equal(a.rt.jobs.get("mon-1")!.state, "running");
+	await waitFor(() => (b.rt.jobs.get("mon-1")?.state === "exited" ? true : undefined), "B's handle to record the exit");
+	assert.equal(groupAlive(pgid), false);
+	assert.deepEqual(onDisk(b, "mon-1")!.exit, { code: 0, signal: null }, "the owner's code is on disk");
+	a.rt.footerJobs(); // A's tick: nothing reloaded, the record in memory still says running, the process is gone
+	assert.deepEqual(onDisk(b, "mon-1")!.exit, { code: 0, signal: null }, "A's tick left the owner's exit code alone on disk");
+	assert.equal(onDisk(b, "mon-1")!.state, "exited");
+	assert.deepEqual(a.rt.jobs.get("mon-1")!.exit, { code: 0, signal: null }, "and A's memory now carries the owner's truth, not an unknown exit");
+});
+
 test("the footer's refresh tick finds it by itself: with no tool call at all the line goes from `running` to `exit unknown`, and the record follows", { timeout: 20_000 }, async () => {
 	const a = harness();
 	a.start("sleep 0.7", { description: "short", persistent: true }); // mon-1
