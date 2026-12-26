@@ -74,6 +74,36 @@ test("AC (a) pure: serialise → parse round-trips the registry — the RegExp p
 	assert.deepEqual({ ...back, jobs: [] }, { ...file, jobs: [] });
 });
 
+test("#16: a flagged pattern survives the round trip — stored as /tick/i, its source alone when it has no flags (as before), parsed back with its flags", () => {
+	const file = empty();
+	file.jobs = [
+		record("mon-1", { policy: resolveWatchPolicy({ notifyOn: "/tick/i", persistent: true }) }),
+		record("mon-2", { policy: resolveWatchPolicy({ notifyOn: "tick" }) }),
+		record("mon-3"),
+	];
+	const stored = JSON.parse(serialise(file)) as { jobs: { policy: { notifyOn?: string } }[] };
+	assert.equal(stored.jobs[0].policy.notifyOn, "/tick/i", "the flags travel with the source");
+	assert.equal(stored.jobs[1].policy.notifyOn, "tick", "no flags → the bare source, byte-identical to what main writes");
+	assert.equal(stored.jobs[2].policy.notifyOn, undefined);
+	const back = parse(serialise(file))!;
+	assert.equal(back.jobs[0].policy.notifyOn?.source, "tick", "the literal form is parsed back by the same grammar");
+	assert.equal(back.jobs[0].policy.notifyOn?.flags, "i");
+	assert.equal(back.jobs[0].policy.notifyOn?.test("TICK 1"), true);
+	assert.equal(back.jobs[1].policy.notifyOn?.source, "tick");
+	assert.equal(back.jobs[1].policy.notifyOn?.flags, "");
+	assert.equal(back.jobs[2].policy.notifyOn, undefined);
+});
+
+test("#16: a registry text a flag-carrying pattern was written into reloads with its flags; a stored pattern that does not compile is still no filter, never a crash", () => {
+	const base = JSON.parse(serialise({ ...empty(), jobs: [record("mon-1")] })) as { jobs: Record<string, unknown>[] };
+	const withFlags = JSON.stringify({ ...empty(), jobs: [{ ...base.jobs[0], policy: { timeoutMs: 0, persistent: true, notifyOn: "/tick/i", untilExit: false, stallMs: 0 } }] });
+	const reloaded = parse(withFlags)!.jobs[0].policy.notifyOn;
+	assert.equal(reloaded?.source, "tick");
+	assert.equal(reloaded?.flags, "i");
+	const withGarbage = JSON.stringify({ ...empty(), jobs: [{ ...base.jobs[0], policy: { timeoutMs: 0, persistent: true, notifyOn: "/(/", untilExit: false, stallMs: 0 } }] });
+	assert.equal(parse(withGarbage)!.jobs[0].policy.notifyOn, undefined, "a pattern that no longer compiles is no filter");
+});
+
 test("AC (c) pure: a corrupt registry file parses to undefined (an empty registry) — garbage, truncated JSON, a wrong version, a non-object", () => {
 	for (const text of ["", "{not json", '{"version":1,"jobs":[{"id":"mon-1"', '{"version":2,"lastShutdownAt":null,"nextId":1,"jobs":[]}', "[]", "null", '{"version":1}']) {
 		assert.equal(parse(text), undefined, text);

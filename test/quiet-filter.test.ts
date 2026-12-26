@@ -68,6 +68,59 @@ test("AC (a) quiet error: an invalid notifyOn is a tool error before anything st
 	await h.stopAll();
 });
 
+test("#16: notifyOn \"/tick/\" is the pattern tick — the result text shows /tick/ (never /\\/tick\\//), six `tick N` lines are six events; the details and the job's policy carry the same regex", { timeout: 20_000 }, async () => {
+	const h = harness({ flushMs: 150 });
+	const started = h.start('for i in 1 2 3 4 5 6; do echo "tick $i"; done; sleep 30', { notifyOn: "/tick/", persistent: true, description: "smoke ticks" });
+	assert.match(started.text, /Only lines matching \/tick\/ become events/, started.text);
+	assert.equal(started.details.notifyOn, "tick");
+	assert.deepEqual(h.rt.jobs.get("mon-1")!.policy.notifyOn, /tick/, "the job's last policy");
+	const delivered = await waitFor(() => (h.events().flatMap((n) => n.lines).length >= 6 ? true : undefined), "six events", 1_500).catch(() => false);
+	assert.equal(delivered, true, `six tick lines under notifyOn \"/tick/\" → six events: ${JSON.stringify(h.events().map((n) => n.lines))}`);
+	await h.stopAll();
+});
+
+test("#16: notifyOn \"/tick/i\" — the flag is honoured (TICK is an event, tock is not); the text, the details and the policy all say /tick/i", { timeout: 20_000 }, async () => {
+	const h = harness({ flushMs: 150 });
+	const started = h.start('echo "TICK 1"; echo "tick 2"; echo "tock 3"; sleep 30', { notifyOn: "/tick/i", persistent: true });
+	assert.match(started.text, /Only lines matching \/tick\/i become events/, started.text);
+	assert.equal(started.details.notifyOn, "/tick/i");
+	const delivered = await waitFor(() => (h.events().flatMap((n) => n.lines).length >= 2 ? true : undefined), "two events", 1_500).catch(() => false);
+	assert.equal(delivered, true, `TICK 1 and tick 2 under notifyOn \"/tick/i\": ${JSON.stringify(h.events().map((n) => n.lines))}`);
+	await sleep(200);
+	assert.deepEqual(h.events().flatMap((n) => n.lines), ["TICK 1", "tick 2"], "tock is not an event");
+	assert.equal(h.rt.jobs.get("mon-1")!.policy.notifyOn?.flags, "i", "the job's last policy keeps the flag");
+	await h.stopAll();
+});
+
+test("#16: an invalid notifyOn ([, /(, /(/i — and a flag outside i m s) is an error result before anything starts: isError true, one line quoting the pattern and the regex error, no job, no watch, no id consumed; monitor_attach the same, the job's policy untouched", { timeout: 20_000 }, async () => {
+	const h = harness();
+	for (const bad of ["[", "/(/", "/(/i", "/tick/g"]) {
+		const refused = h.start("sleep 30", { notifyOn: bad });
+		assert.equal(refused.isError, true, `notifyOn ${JSON.stringify(bad)}: an error result, not a throw`);
+		assert.ok(!refused.text.includes("\n"), `one line: ${refused.text}`);
+		assert.ok(refused.text.includes(JSON.stringify(bad)), `quotes the pattern: ${refused.text}`);
+		assert.match(refused.text, /Invalid regular expression|flags i, m, s/, `the regex error: ${refused.text}`);
+		assert.equal(refused.details.taskId, undefined, "nothing was started, so there is no task");
+	}
+	assert.equal(h.rt.jobs.size, 0, "no job record");
+	assert.equal(h.rt.watches.size, 0, "no watch");
+	assert.deepEqual(h.rt.lines(), [], "nothing to list");
+	await sleep(100);
+	assert.equal(h.notices.length, 0, "no notice, no spawn error: nothing was started");
+	h.start("sleep 30", { persistent: true }); // mon-1: the ids of the refused calls were not consumed
+	assert.equal(h.rt.watches.size, 1);
+	h.rt.watches.get("mon-1")!.core.dispose("deadline"); // end that watch to reach the policy resolution
+	await sleep(0);
+	const before = h.rt.jobs.get("mon-1")!.policy;
+	const refused = h.rt.attach({ taskId: "mon-1", notifyOn: "/(/" });
+	assert.equal(refused.isError, true, "an error result on monitor_attach too");
+	assert.match(refused.text, /"\/\(\/".*Invalid regular expression/, refused.text);
+	assert.equal(refused.details.attached, false);
+	assert.equal(h.rt.watches.size, 0, "no watch was created");
+	assert.deepEqual(h.rt.jobs.get("mon-1")!.policy, before, "the stored policy is untouched");
+	await h.stopAll();
+});
+
 test("monitor_attach takes notifyOn: only the new output's matching lines are delivered under the new policy, which becomes the job's last policy", { timeout: 20_000 }, async () => {
 	const h = harness({ flushMs: 150 });
 	h.start('echo "keep-1"; sleep 30', { persistent: true }); // the starting watch sees everything

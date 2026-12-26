@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { MONITOR_ATTACH_DESCRIPTION, MONITOR_DESCRIPTION, MONITOR_GUIDELINES } from "../src/results.ts";
+import { MONITOR_ATTACH_DESCRIPTION, MONITOR_DESCRIPTION, MONITOR_GUIDELINES, formatQuietPolicy } from "../src/results.ts";
+import { resolveWatchPolicy } from "../src/policy.ts";
 
 /**
  * AC (f): the `monitor` tool description and prompt guidelines teach the
@@ -69,4 +70,24 @@ test("AC (h) README: the quiet parameters and when to use them, the debounce wit
 	assert.match(readme, /⚠/, "the stalled flag in the footer");
 	assert.match(readme, /stall-timer\.ts/, "the new module in the layout");
 	assert.doesNotMatch(readme, /outlives its watch|the job's, like `blocked`/i, "the flag is the watch's (spec R6): no job-level wording left");
+});
+
+test("#16: the quiet-policy text shows the effective regex — /tick/ and /tick/i — never the escaped delimiters; NOTIFY_ON_TEXT states the format with an example; the README mentions it", () => {
+	for (const pattern of ["/tick/", "/tick/i"]) {
+		const text = formatQuietPolicy(resolveWatchPolicy({ notifyOn: pattern }));
+		assert.match(text, new RegExp(`Only lines matching ${pattern} become events`), `${pattern}: ${text}`);
+		assert.doesNotMatch(text, /\\\//, `${pattern}: the delimiters are never escaped in the text (${text})`);
+	}
+	assert.match(formatQuietPolicy(resolveWatchPolicy({ notifyOn: "tick" })), /Only lines matching \/tick\/ become events/, "a bare pattern is shown as the regex it is");
+	// NOTIFY_ON_TEXT is the parameter's description as the glue registers it (the constant lives with the other tool text).
+	const sources = readFileSync(new URL("../index.ts", import.meta.url), "utf8") + readFileSync(new URL("../src/results.ts", import.meta.url), "utf8");
+	const description = /NOTIFY_ON_TEXT = "([^"]*)"/.exec(sources)?.[1];
+	assert.ok(description, "the glue's sources define NOTIFY_ON_TEXT");
+	assert.match(description, /`tick`, `\/tick\/` or `\/tick\/i`|tick, \/tick\/ or \/tick\/i/, `the three spellings, with the example: ${description}`);
+	assert.match(description, /i, m, s/, "the flags honoured");
+	assert.match(readFileSync(new URL("../index.ts", import.meta.url), "utf8"), /description:\s*NOTIFY_ON_TEXT,/, "the parameter carries it");
+	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+	assert.match(readme, /`tick`, `\/tick\/` or `\/tick\/i`/, "README: the three spellings");
+	assert.match(readme, /`i`, `m`, `s`/, "README: the flags");
+	assert.doesNotMatch(readme, /no flags\)/, "README: the old \"case-sensitive, no flags\" is gone");
 });

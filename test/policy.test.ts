@@ -68,3 +68,39 @@ test("notifyOn \"\" is no filter: an empty pattern resolves to undefined (no Reg
 	assert.deepEqual(policy, plain(DEFAULT_TIMEOUT_MS), "the same resolved policy as with no parameter at all");
 	assert.equal(resolveWatchPolicy({ notifyOn: " " }).notifyOn?.source, " ", "a whitespace pattern is a pattern (it matches lines with a space)");
 });
+
+test("#16: notifyOn in its three spellings — tick, /tick/ and /tick/i — are one pattern: the delimiters are stripped, the flags i m s are honoured, nothing else is added", () => {
+	const cases: [string, string, string][] = [
+		["tick", "tick", ""],
+		["/tick/", "tick", ""],
+		["/tick/i", "tick", "i"],
+		["/^ERR/ms", "^ERR", "ms"],
+		["/^keep\\//", "^keep\\/", ""], // an escaped slash inside the literal is the source's own escape, kept as written
+		["/a\\/b/", "a\\/b", ""],
+	];
+	for (const [pattern, source, flags] of cases) {
+		const re = resolveWatchPolicy({ notifyOn: pattern }).notifyOn!;
+		assert.equal(re.source, source, `notifyOn ${JSON.stringify(pattern)}: the source`);
+		assert.equal(re.flags, flags, `notifyOn ${JSON.stringify(pattern)}: the flags`);
+	}
+	const flagged = resolveWatchPolicy({ notifyOn: "/tick/i" }).notifyOn!;
+	assert.equal(isEventLine({ notifyOn: flagged, untilExit: false, stallMs: 0 }, "TICK 1"), true, "/tick/i matches TICK");
+	assert.equal(isEventLine(resolveWatchPolicy({ notifyOn: "tick" }), "TICK 1"), false, "tick alone stays case-sensitive");
+	assert.equal(String(flagged), "/tick/i", "the effective regex, as the result text shows it");
+	// A bare pattern that merely starts with a slash is still a pattern: only a closing delimiter makes the literal form.
+	assert.equal(resolveWatchPolicy({ notifyOn: "/tick" }).notifyOn?.source, "\\/tick");
+	assert.equal(resolveWatchPolicy({ notifyOn: "^/api/" }).notifyOn?.source, "^\\/api\\/");
+});
+
+test("#16: a flag outside i, m, s is refused like an invalid pattern (g and y would make the regex stateful under test(); the issue names i, m, s)", () => {
+	for (const bad of ["/tick/g", "/tick/y", "/tick/u", "/tick/e"]) {
+		assert.throws(
+			() => resolveWatchPolicy({ notifyOn: bad }),
+			(err: unknown) => err instanceof Error && /^notifyOn must be a valid JavaScript regular expression/.test(err.message) && /flags i, m, s/.test(err.message),
+			`notifyOn ${JSON.stringify(bad)}`,
+		);
+	}
+	for (const bad of ["[", "/(/", "/(/i", "/tick/ii"]) {
+		assert.throws(() => resolveWatchPolicy({ notifyOn: bad }), /^Error: notifyOn must be a valid JavaScript regular expression/, `notifyOn ${JSON.stringify(bad)}`);
+	}
+});
