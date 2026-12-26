@@ -112,7 +112,7 @@ test("AC (e): a running job with ttl_ms 60000 → at 60 s it is killed (no survi
 	h.start("sleep 30 & sleep 30", { persistent: true, ttl_ms: 60_000, description: "ttl" });
 	const pgid = h.rt.jobs.get("mon-1")!.pgid;
 	assert.equal(timers.length, 1, "one TTL timer per job");
-	assert.equal(timers[0].ms, 60_000, "armed for the job's TTL");
+	assert.ok(timers[0].ms > 59_000 && timers[0].ms <= 60_000, `armed for the job's TTL (the time left from now: ${timers[0].ms} ms)`);
 	assert.equal(groupAlive(pgid), true);
 	timers[0].fn(); // 60 s pass
 	await waitFor(() => (groupAlive(pgid) ? undefined : true), "the group to be gone", 6_000);
@@ -244,4 +244,19 @@ test("a shut-down runtime is inert: the exit of a job that ends after the shutdo
 	const h2 = second(h1);
 	assert.match(h2.rt.reconcile()!.text, /1 job from an earlier pi session is still running|0 jobs from an earlier pi session.*1 job ended since the last shutdown/);
 	assert.equal(h2.rt.jobs.get("mon-1")!.state, "exited");
+});
+
+test("AC (j): README and glue — durability, the registry location, the TTL and ttl_ms are documented; the detached-jobs message is queued for the next turn (no triggerTurn) and the TTL parameter is in the schema", () => {
+	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+	for (const pattern of [/## What happens across restarts/, /jobs\.json/, /lastShutdownAt/, /deliverAs: "nextTurn"/, /killed\(ttl\)/, /ttl_ms/, /1 min – 7 days/, /exit unknown/, /jobs\.json\.corrupt/, /not\*\* an immortal job/, /no live synchronisation/, /monitor_attach\(\{"taskId": "mon-N"\}\)/]) {
+		assert.match(readme, pattern, `README mentions ${pattern}`);
+	}
+	assert.doesNotMatch(readme, /durable-registry ticket/, "no forward reference to this ticket is left");
+	assert.doesNotMatch(readme, /does not outlive the session/, "the orphan outlives the session since this ticket");
+	const glue = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
+	assert.match(glue, /customType: "monitor-detached".*\{ deliverAs: "nextTurn" \}/s, "the detached-jobs message is queued for the next prompt");
+	const start = glue.slice(glue.indexOf('pi.on("session_start"'), glue.indexOf('pi.on("session_shutdown"'));
+	assert.doesNotMatch(start, /triggerTurn: true/, "session_start triggers no turn");
+	assert.match(glue, /ttl_ms: Type\.Optional\(Type\.Number\(\{ minimum: 60_000, maximum: 604_800_000/);
+	assert.match(glue, /runtime\.reconcile\(\)/);
 });
