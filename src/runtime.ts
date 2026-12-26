@@ -352,12 +352,13 @@ export class MonitorRuntime {
 	 * count. A job of another directory that ended without this runtime
 	 * touching it is in neither (it is in `monitor_list` / `/monitors`).
 	 *
-	 * Nothing is reloaded here — the tick reads memory (a job another session
-	 * started since is in neither half until this session's next tool call) —
-	 * but the running jobs without a handle are checked (`checkLiveness`):
-	 * the tick is what finds a job that ended while nobody watched when no
-	 * tool is called; one found dead is recorded once and the line of this
-	 * very render already carries its outcome.
+	 * Nothing is reloaded here while every such job is alive — the tick
+	 * reads memory (a job another session started since is in neither half
+	 * until this session's next tool call) — but the running jobs without a
+	 * handle are checked (`checkLiveness`): the tick is what finds a job that
+	 * ended while nobody watched when no tool is called; one found dead costs
+	 * one reload (the owner's record, if any, wins) and is recorded once, and
+	 * the line of this very render already carries its outcome.
 	 */
 	footerJobs(): FooterSource {
 		this.checkLiveness();
@@ -621,16 +622,23 @@ export class MonitorRuntime {
 	 * List-time liveness: every `running` record this runtime holds no
 	 * process handle for — a job another runtime started, or one whose handle
 	 * went with a shutdown — is checked against the process table, one
-	 * `kill(pgid, 0)` each; one whose group is gone ended while nobody watched
+	 * `kill(-pgid, 0)` each; one whose group is gone ended while nobody watched
 	 * and is recorded `exited(unknown)` through `recordGone`, the path the
 	 * session start uses. Once per job: the record leaves `running`, so the
 	 * next call finds nothing to check for it. A job with a handle is none of
 	 * this check's business (its handle reports the exit, with its code); a
 	 * record whose pgid is not one a process group can have is left alone
 	 * (`groupAlive` would answer false for it, and a record must never turn
-	 * `exited` on that). Nothing is reloaded: the callers that read the file
-	 * did so already (`refresh()`), and the footer tick must not. Returns how
-	 * many jobs were checked.
+	 * `exited` on that).
+	 *
+	 * The alive path reloads nothing — the footer tick, which calls this on
+	 * whatever memory it has, stays file-free there. The dead path reloads
+	 * first: the memory may be stale (the session that holds the handle may
+	 * have recorded the real exit since this runtime last read the file), and
+	 * a record that is no longer `running` on disk is not ours to record —
+	 * `recordGone` over a stale `running` object would out-stamp the owner's
+	 * `exit 0` and replace it with `unknown`. One extra load per dead job.
+	 * Returns how many jobs were checked.
 	 */
 	private checkLiveness(): number {
 		if (this.shutDown) return 0; // a shut-down runtime records and saves nothing
@@ -638,7 +646,10 @@ export class MonitorRuntime {
 		for (const job of this.jobs.running()) {
 			if (this.handles.has(job.id) || !probeablePgid(job.pgid)) continue;
 			checked++;
-			if (!groupAlive(job.pgid)) this.recordGone(job);
+			if (groupAlive(job.pgid)) continue;
+			this.refresh(); // never overwritten from here: the record as it is now, not as this runtime last saw it
+			const current = this.jobs.get(job.id);
+			if (current?.state === "running") this.recordGone(current);
 		}
 		return checked;
 	}
