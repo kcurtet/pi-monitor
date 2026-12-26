@@ -27,7 +27,7 @@ test("AC (e) quiet: stallMs 1200 — a job silent for 1.2 s → one stalled noti
 	const pgid = jobState(h).pgid;
 	assert.equal(groupAlive(pgid), true, "a stall never kills the job");
 	assert.equal(jobState(h).state, "running");
-	assert.equal(stalledFlag(h), true, "the flag is on the job record");
+	assert.equal(stalledFlag(h), true, "the flag is the watch's (read here through the footer source)");
 	assert.equal(h.rt.footerJobs()[0].stalled, true);
 	assert.match(formatFooter(h.rt.footerJobs(), Date.now())!.text, /⚠ mon-1 build \d+s/);
 	assert.match(h.rt.list().text, /^- mon-1 \[bash\] build — running \d+s, stalled, watch attached$/);

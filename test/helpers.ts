@@ -13,8 +13,10 @@ import type { Notice } from "../src/watch-core.ts";
 /**
  * Shared by the quiet-watch test files (ticket #7: `notifyOn`, `untilExit`,
  * the debounce with a max-wait, `stallMs`): a harness over the Node-only
- * runtime with real processes — the same operations the tools call. Not a
- * test file (`node --test` runs `*.test.ts` only); typechecked with the rest.
+ * runtime with real processes — the same operations the tools call. It holds
+ * no tests, but `node --test` still runs it (Node 24's default pattern covers
+ * every `.ts` under a `test/` directory, so it shows up as `test/helpers.ts`
+ * with 0 tests — harmless, not counted); typechecked with the rest.
  * Every process group created is recorded and killed on `teardown()` (SIGKILL,
  * by pgid only — never by name); the test files share no state, so they run
  * in parallel, one process each. Timing assertions leave margins for a loaded

@@ -8,8 +8,11 @@ import { formatFooter } from "../src/footer.ts";
 import { groupAlive } from "../src/job.ts";
 import { BLOCKED_INSTRUCTION, renderNotice } from "../src/notice.ts";
 import { logPaths } from "../src/paths.ts";
+import { resolveWatchPolicy } from "../src/policy.ts";
 import { MonitorRuntime, type MonitorRuntimeOptions } from "../src/runtime.ts";
-import type { Notice } from "../src/watch-core.ts";
+import { WatchCore, type Notice } from "../src/watch-core.ts";
+import { notBlocked } from "../src/blocked.ts";
+import type { BashWatch } from "../src/bash-watch.ts";
 
 /**
  * The operations behind the tools (start, attach, stop, list, shutdown) on the
@@ -563,4 +566,18 @@ test("/monitors: each job line carries the events delivered by its watches (also
 	assert.equal(h.rt.eventsDelivered("mon-404"), 0);
 	h.rt.stop({ taskId: "all" });
 	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
+});
+
+test("isStalled ignores a dead job even if its watch flag is up (pins the state guard): a killed record with a watch whose flag says stalled → no ⚠, no `stalled` on the list, details false", () => {
+	const h = harness();
+	const now = Date.now();
+	// State built by hand (no process): the record says killed, a watch is still registered for it with its flag up — the state of the SIGTERM→SIGKILL window, or of a bug.
+	h.rt.jobs.add({ id: "mon-7", description: "dead", command: "sleep 30", cwd: "/tmp", pid: 1, pgid: 1, startedAt: now - 5_000, state: "killed", exit: { code: null, signal: "SIGTERM" }, endedAt: now - 1_000, logs: logPaths(h.dir, "mon-7"), policy: resolveWatchPolicy({ stallMs: 1_000 }), blocked: notBlocked(), watch: { status: "attached" } });
+	const core = new WatchCore({ id: "mon-7", description: "dead", kind: "bash", deliver: () => {} });
+	h.rt.watches.add({ core, bash: { core, stalled: true } as unknown as BashWatch });
+	assert.equal(h.rt.footerJobs().find((job) => job.id === "mon-7")!.stalled, false, "a dead job is never stalled, whatever its watch says");
+	assert.doesNotMatch(formatFooter(h.rt.footerJobs(), now)!.text, /⚠/);
+	assert.doesNotMatch(h.rt.list().text, /stalled/, h.rt.list().text);
+	assert.equal(h.rt.list().details.jobs.find((job) => job.taskId === "mon-7")!.stalled, false);
+	core.dispose();
 });
