@@ -23,7 +23,7 @@ A job's stdin is closed, so a command that needs a human decision cannot ask. A 
 
 - A line matching `^::monitor-blocked::\s*(.*)$` on **stdout or stderr** marks the **job** blocked with the captured question. Detection is job-level: it happens whether or not a watch is attached (the job's logs are read for the job's whole life), so `monitor_list` / `/monitors` always show it (`running 12s, blocked: Deploy to prod? [y/n], watch attached`).
 - The **`blocked` notice** is sent only while a watch is attached, at once: the question, the instruction below, the log paths, and the marker line itself (tagged `[stderr] ` when it came from stderr). It is not a final notice — the watch stays attached and still reports the exit or the deadline.
-- The flag clears when the job prints anything after the marker; a later marker raises it again with a new notice (once per silent period). Blocked lines are never dropped by the overflow cap.
+- The flag clears when the job prints anything after the marker (a blank line is not output: it does not clear it); a later marker raises it again with a new notice (once per silent period). Blocked lines are never dropped by the overflow cap.
 - The job is **never** killed or paused by the protocol: `monitor_stop` it only once the answer arrived. `monitor_attach` on a blocked job reports it as blocked with its question (and attaches a normal watch).
 
 What the agent does with a `Blocked:` notice (the notice carries this instruction verbatim): *ask the user in chat; do not kill or re-run the job before the answer; once the answer arrives, either `monitor_stop` the job and re-run it with the answer, or have the user run the step. The job is left running meanwhile.* There is no answer file: v1 asks in chat and re-runs.
