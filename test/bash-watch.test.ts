@@ -6,6 +6,7 @@ import test, { after } from "node:test";
 
 import { createBashWatch, type BashWatch, type BashWatchOptions } from "../src/bash-watch.ts";
 import { groupAlive } from "../src/job.ts";
+import type { JobExit } from "../src/jobs.ts";
 import { renderNotice } from "../src/notice.ts";
 import { logPaths } from "../src/paths.ts";
 import { formatMonitorList, formatMonitorsLine, WatchRegistry, type WatchLike } from "../src/registry.ts";
@@ -49,6 +50,8 @@ interface Recorded extends Notice {
 interface Harness {
 	watch: BashWatch;
 	notices: Recorded[];
+	/** The job's exit as reported to the runtime (`onExit`): observed with or without a watch. */
+	exits: JobExit[];
 	final(): Recorded | undefined;
 	registry: WatchRegistry<WatchLike>;
 	dir: string;
@@ -58,6 +61,7 @@ function start(command: string, overrides: Partial<BashWatchOptions> = {}): Harn
 	const dir = mkdtempSync(join(tmpdir(), "pi-monitor-watch-"));
 	dirs.push(dir);
 	const notices: Recorded[] = [];
+	const exits: JobExit[] = [];
 	const registry = new WatchRegistry<WatchLike>();
 	const watch = createBashWatch({
 		id: "mon-1",
@@ -69,6 +73,7 @@ function start(command: string, overrides: Partial<BashWatchOptions> = {}): Harn
 		flushMs: 80,
 		deliver: (notice) => notices.push({ ...notice, text: renderNotice(notice.watch, notice.lines, notice.isFinal, notice.reason) }),
 		onEnded: (core) => registry.remove(core.id),
+		onExit: (exit) => exits.push(exit),
 		...overrides,
 	});
 	registry.add(watch);
@@ -76,11 +81,14 @@ function start(command: string, overrides: Partial<BashWatchOptions> = {}): Harn
 	return {
 		watch,
 		notices,
+		exits,
 		registry,
 		dir,
 		final: () => notices.find((n) => n.isFinal),
 	};
 }
+
+const gone = (h: Harness, ms = 3_000) => waitFor(() => (groupAlive(h.watch.pgid) ? undefined : true), "the group to be gone", ms);
 
 const allLines = (notices: Recorded[]) => notices.flatMap((n) => n.lines);
 
@@ -146,39 +154,58 @@ test("AC (d): log file deleted while the command runs → tailing resumes from t
 	assert.ok(final.text.includes(`Full output: ${logs.stdout}`));
 });
 
-test("AC (e): a stopped watch is gone from the list and its process group is gone", { timeout: 20_000 }, async () => {
+test("stop (what monitor_stop does): the watch ends silently, is forgotten, and the job's group is gone", { timeout: 20_000 }, async () => {
 	const h = start("sleep 600");
 	await sleep(150);
 	assert.equal(h.registry.get("mon-1"), h.watch, "listed while running");
 	assert.match(formatMonitorsLine(h.watch.core), /^mon-1 \[bash\] desc — 0 events, \d+s$/);
 
-	h.watch.stop(); // what monitor_stop does
-	h.watch.core.finalize("stopped");
+	h.watch.end("stopped"); // no notice
+	h.watch.job.kill();
 
 	assert.equal(h.registry.get("mon-1"), undefined);
 	assert.equal(formatMonitorList([], h.registry.list().map((w) => w.core)), "No running monitors.");
-	await waitFor(() => (groupAlive(h.watch.pgid) ? undefined : true), "the group to be gone", 2_000);
+	await gone(h, 2_000);
 	assert.throws(() => process.kill(-h.watch.pgid, 0), { code: "ESRCH" });
-	assert.equal(h.notices.length, 0, "a stop with no events sends no notice (v0.1 behaviour)");
+	await sleep(100);
+	assert.equal(h.notices.length, 0, "a stop sends no notice, not even a final one");
+	assert.deepEqual(h.exits, [{ code: null, signal: "SIGTERM" }], "the job's exit is still observed once the watch is gone");
 });
 
 test("stop: a background child (`sleep 600 &`) dies with the group, not only the shell", { timeout: 20_000 }, async () => {
 	const h = start("sleep 600 & sleep 600");
 	await sleep(200);
-	h.watch.stop();
-	h.watch.core.finalize("stopped");
-	await waitFor(() => (groupAlive(h.watch.pgid) ? undefined : true), "the group to be gone", 3_000);
+	h.watch.job.kill();
+	await gone(h);
 	assert.throws(() => process.kill(-h.watch.pgid, 0), { code: "ESRCH" });
 });
 
-test("deadline: the watch ends with the timeout notice (re-arm hint + log path) and the job group is killed", { timeout: 20_000 }, async () => {
-	const h = start("sleep 600", { timeoutMs: 300 });
-	const final = await waitFor(() => h.final(), "the timeout notice");
-	assert.equal(final.reason, "timeout");
-	assert.ok(final.text.includes("Deadline expired. Re-arm the watch"), final.text);
+test("AC (a): deadline → the watch ends with a deadline notice that says the job is still running and how to re-attach; the process is alive", { timeout: 20_000 }, async () => {
+	const h = start("sleep 30", { timeoutMs: 500 });
+	await sleep(650);
+	const final = h.final();
+	assert.ok(final, "the watch ended at the deadline");
+	assert.equal(final.reason, "deadline");
+	assert.ok(final.text.includes("The job is still running (pid " + h.watch.pid + ")"), final.text);
+	assert.ok(final.text.includes('Re-attach with monitor_attach({"taskId": "mon-1"})'), final.text);
+	assert.ok(!final.text.includes("Re-arm"), "the job must not be re-run: " + final.text);
 	assert.ok(final.text.includes(`Full output: ${logPaths(h.dir, "mon-1").stdout}`));
-	await waitFor(() => (groupAlive(h.watch.pgid) ? undefined : true), "the group to be gone", 3_000);
-	assert.equal(h.registry.size, 0);
+	assert.equal(h.registry.size, 0, "the watch is forgotten, the job is not");
+	assert.equal(groupAlive(h.watch.pgid), true, "the job survived its watch's deadline");
+	assert.equal(h.exits.length, 0, "nothing exited");
+	assert.deepEqual(h.notices, [final], "one notice: the deadline (no exit, no stop)");
+	h.watch.job.kill();
+	await gone(h, 2_000);
+});
+
+test("deadline: lines still on disk when it passes are carried by the deadline notice (nothing is lost to the re-attached watch)", { timeout: 20_000 }, async () => {
+	const h = start("echo before; sleep 30", { timeoutMs: 400, flushMs: 10_000 });
+	const final = await waitFor(() => h.final(), "the deadline notice");
+	assert.equal(final.reason, "deadline");
+	assert.deepEqual(final.lines, ["before"], "polled from the log at the deadline although the batch timer had not fired");
+	assert.equal(groupAlive(h.watch.pgid), true);
+	h.watch.job.kill();
+	await gone(h, 2_000);
 });
 
 test("events are batched: lines within the flush interval share one notice; caps stay (15 shown, drop-oldest counted)", { timeout: 20_000 }, async () => {
@@ -197,11 +224,10 @@ test("events are batched: lines within the flush interval share one notice; caps
 test("dispose (session shutdown): kills the group, no notice, watch forgotten", { timeout: 20_000 }, async () => {
 	const h = start("sleep 600");
 	await sleep(150);
-	h.watch.core.dispose();
 	h.watch.dispose(); // what session_shutdown does for a bash watch
 	h.registry.clear();
-	await waitFor(() => (groupAlive(h.watch.pgid) ? undefined : true), "the group to be gone", 3_000);
-	await sleep(150);
+	await gone(h);
+	await waitFor(() => (h.exits.length ? h.exits : undefined), "the exit to be observed");
 	assert.equal(h.notices.length, 0);
 });
 
@@ -215,6 +241,7 @@ test("spawn failure (log directory cannot be created) → [spawn error] event an
 	assert.deepEqual(final.lines.map((l) => l.replace(/: .*$/, "")), ["[spawn error] ENOTDIR"]);
 	assert.equal(h.watch.pgid, 0);
 	assert.equal(h.registry.size, 0);
+	assert.deepEqual(h.exits, [], "nothing was started, so nothing exited");
 });
 
 test("spawn failure reported after the call (shell not found) → [spawn error] with the real errno, an error notice, nothing left running, no uncaught exception", { timeout: 20_000 }, async () => {

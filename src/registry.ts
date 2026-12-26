@@ -5,7 +5,7 @@
  * keeps its attached watches in.
  */
 
-import type { JobRecord, WatchStatus } from "./jobs.ts";
+import type { JobExit, JobRecord, JobState, WatchStatus } from "./jobs.ts";
 import type { WatchCore } from "./watch-core.ts";
 
 export const NO_MONITORS_TEXT = "No running monitors.";
@@ -45,8 +45,16 @@ export class WatchRegistry<W extends WatchLike> {
 
 const seconds = (ms: number) => Math.max(0, Math.round(ms / 1000));
 
+/** What the state text of a job needs. */
+export interface JobStateView {
+	state: JobState;
+	exit: JobExit | undefined;
+	startedAt: number;
+	endedAt: number | undefined;
+}
+
 /** `running 12s` · `exit 0 after 3s` · `signal SIGKILL after 9s` · `killed after 10s`. */
-export function formatJobState(job: JobRecord, now = Date.now()): string {
+export function formatJobState(job: JobStateView, now = Date.now()): string {
 	if (job.state === "running") return `running ${seconds(now - job.startedAt)}s`;
 	const after = `after ${seconds((job.endedAt ?? now) - job.startedAt)}s`;
 	if (job.state === "killed") return `killed ${after}`;

@@ -6,12 +6,21 @@ import {
 	formatEventBody,
 	formatEventsNotice,
 	formatFinalNotice,
+	formatJobEnded,
+	lastLines,
+	renderNotice,
 	truncateLine,
+	type NoticeView,
 } from "../src/notice.ts";
 import { MAX_EVENTS_PER_NOTICE, MAX_LINE_LENGTH } from "../src/policy.ts";
+import { logPaths } from "../src/paths.ts";
+import { formatAttachResult, formatStarted, formatStopped } from "../src/results.ts";
 
 const STARTED_AT = 1_700_000_000_000;
 const seq = (from: number, count: number) => Array.from({ length: count }, (_, i) => `l${from + i}`);
+
+const bash: NoticeView = { id: "mon-1", description: "build", kind: "bash", pid: 4242, startedAt: STARTED_AT, stats: { eventCount: 3, dropped: 0 }, logs: logPaths("/logs", "mon-1") };
+const ws: NoticeView = { id: "mon-2", description: "feed", kind: "ws", startedAt: STARTED_AT, stats: { eventCount: 0, dropped: 0 } };
 
 test("truncateLine: lines up to 500 chars are kept as-is; longer ones are cut to 500 and get an ellipsis", () => {
 	assert.equal(truncateLine("x".repeat(MAX_LINE_LENGTH)), "x".repeat(MAX_LINE_LENGTH));
@@ -19,13 +28,14 @@ test("truncateLine: lines up to 500 chars are kept as-is; longer ones are cut to
 });
 
 test("events notice: header, count, the lines themselves and the keep-working footer", () => {
-	const text = formatEventsNotice("mon-1", "app errors", ["ERR boom", "[stderr] oops"], { eventCount: 2, dropped: 0 });
+	const text = formatEventsNotice({ ...bash, stats: { eventCount: 2, dropped: 0 } }, ["ERR boom", "[stderr] oops"]);
 	assert.equal(
 		text,
 		[
-			"[Monitor mon-1 — app errors] 2 new event(s) (total 2):",
+			"[Monitor mon-1 — build] 2 new event(s) (total 2):",
 			"ERR boom",
 			"[stderr] oops",
+			`Full output: ${bash.logs!.stdout} (stderr: ${bash.logs!.stderr})`,
 			"Keep working on your current task; react to this only if the events require it.",
 		].join("\n"),
 	);
@@ -42,39 +52,114 @@ test("events notice: more than 15 lines shows the first 15 and summarises the re
 });
 
 test("events notice: long lines are truncated inside the notice", () => {
-	const text = formatEventsNotice("mon-1", "d", ["y".repeat(600)], { eventCount: 1, dropped: 0 });
+	const text = formatEventsNotice({ ...bash, logs: undefined }, ["y".repeat(600)]);
 	assert.ok(text.includes("y".repeat(MAX_LINE_LENGTH) + "…\n"));
 	assert.ok(!text.includes("y".repeat(MAX_LINE_LENGTH + 1)));
 });
 
 test("final notice (clean exit): reason, runtime, totals and last events", () => {
-	const text = formatFinalNotice("mon-1", "build", ["done"], { eventCount: 3, dropped: 0 }, "exited cleanly", STARTED_AT, STARTED_AT + 4_400);
+	const text = formatFinalNotice(bash, ["done"], "exited cleanly", STARTED_AT + 4_400);
 	assert.equal(
 		text,
-		"[Monitor mon-1 — build] Watch ended (exited cleanly) after 4s. Total events: 3. Last events:\ndone",
+		`[Monitor mon-1 — build] Watch ended (exited cleanly) after 4s. Total events: 3. Last events:\ndone\nFull output: ${bash.logs!.stdout} (stderr: ${bash.logs!.stderr})`,
 	);
-	assert.ok(!text.includes("Deadline expired"), "only the timeout reason adds the re-arm hint");
+	assert.ok(!text.includes("Deadline expired"), "only the deadline reason adds a hint");
 });
 
 test("final notice: dropped count is reported, and no lines renders as (no events)", () => {
-	const text = formatFinalNotice("mon-2", "t", [], { eventCount: 3, dropped: 2 }, "exited cleanly", STARTED_AT, STARTED_AT);
-	assert.equal(text, "[Monitor mon-2 — t] Watch ended (exited cleanly) after 0s. Total events: 3 (2 dropped). Last events:\n(no events)");
+	const text = formatFinalNotice({ ...ws, stats: { eventCount: 3, dropped: 2 } }, [], "exited cleanly", STARTED_AT);
+	assert.equal(text, "[Monitor mon-2 — feed] Watch ended (exited cleanly) after 0s. Total events: 3 (2 dropped). Last events:\n(no events)");
 });
 
-test("final notice (timeout): adds the deadline-expired re-arm hint", () => {
-	const text = formatFinalNotice("mon-1", "tail", [], { eventCount: 0, dropped: 0 }, "timeout", STARTED_AT, STARTED_AT + 600_000);
+test("AC (a) deadline notice (command job): says the job is still running and how to re-attach — never to re-run it", () => {
+	const text = formatFinalNotice(bash, [], "deadline", STARTED_AT + 600_000);
 	assert.equal(
 		text,
 		[
-			"[Monitor mon-1 — tail] Watch ended (timeout) after 600s. Total events: 0. Last events:",
+			"[Monitor mon-1 — build] Watch ended (deadline) after 600s. Total events: 3. Last events:",
+			"(no events)",
+			`Full output: ${bash.logs!.stdout} (stderr: ${bash.logs!.stderr})`,
+			"The job is still running (pid 4242) and keeps writing to its logs; only this watch ended. Re-attach with monitor_attach({\"taskId\": \"mon-1\"}) to get its new output again, or monitor_stop it once you no longer need it.",
+		].join("\n"),
+	);
+	assert.ok(text.includes("still running") && text.includes('monitor_attach({"taskId": "mon-1"})'));
+	assert.ok(!text.includes("Re-arm"), "the v0.1 re-arm (start a new Monitor with the same command) hint is gone for jobs");
+});
+
+test("deadline notice (ws watch): no job behind it — the v0.1 re-arm hint stays", () => {
+	const text = formatFinalNotice(ws, [], "deadline", STARTED_AT + 600_000);
+	assert.equal(
+		text,
+		[
+			"[Monitor mon-2 — feed] Watch ended (deadline) after 600s. Total events: 0. Last events:",
 			"(no events)",
 			"Deadline expired. Re-arm the watch (start a new Monitor with the same command) if you still need it.",
 		].join("\n"),
 	);
 });
 
+test("renderNotice: the glue's entry point — events vs final, with the watch's kind and pid", () => {
+	const events = renderNotice(bash, ["x"], false, undefined, STARTED_AT + 10);
+	assert.ok(events.startsWith("[Monitor mon-1 — build] 1 new event(s) (total 3):"));
+	const final = renderNotice(bash, [], true, "deadline", STARTED_AT + 600_000);
+	assert.ok(final.includes("still running (pid 4242)"));
+});
+
 test("exitReason: code 0 is a clean exit, otherwise the signal or the code is named", () => {
 	assert.equal(exitReason(0, null), "exited cleanly");
 	assert.equal(exitReason(1, null), "exited (code 1)");
 	assert.equal(exitReason(null, "SIGTERM"), "exited (SIGTERM)");
+});
+
+test("lastLines: the last 15 complete lines of a log, each truncated to 500 chars; blank pieces dropped", () => {
+	assert.deepEqual(lastLines(""), []);
+	assert.deepEqual(lastLines("a\nb\n"), ["a", "b"]);
+	assert.deepEqual(lastLines("a\nb"), ["a", "b"], "a trailing line without its newline counts");
+	assert.deepEqual(lastLines(seq(1, 20).join("\n") + "\n"), seq(6, 15), "only the last 15");
+	assert.equal(lastLines("x".repeat(600) + "\n")[0], "x".repeat(MAX_LINE_LENGTH) + "…");
+	assert.deepEqual(lastLines("\n\na\n\n"), ["a"], "blank lines are not output");
+});
+
+test("AC (c) monitor_attach on an ended job: the result carries the exit and the last lines of both logs, and says no watch was created", () => {
+	const logs = logPaths("/logs", "mon-1");
+	const text = formatJobEnded(
+		{ id: "mon-1", description: "build", state: "exited", exit: { code: 1, signal: null }, startedAt: STARTED_AT, endedAt: STARTED_AT + 3_000, logs },
+		{ stdout: ["compiling…", "error: boom"], stderr: ["warn: deprecated"] },
+		STARTED_AT + 10_000,
+	);
+	assert.equal(
+		text,
+		[
+			"Job mon-1 (build) already ended: exit 1 after 3s. No watch was created.",
+			`Last lines of ${logs.stdout}:`,
+			"compiling…",
+			"error: boom",
+			`Last lines of ${logs.stderr} (tagged [stderr]):`,
+			"[stderr] warn: deprecated",
+		].join("\n"),
+	);
+	const empty = formatJobEnded({ id: "mon-2", description: "t", state: "killed", exit: undefined, startedAt: STARTED_AT, endedAt: STARTED_AT + 5_000, logs: logPaths("/logs", "mon-2") }, { stdout: [], stderr: [] }, STARTED_AT);
+	assert.ok(empty.includes("already ended: killed after 5s. No watch was created."));
+	assert.ok(empty.includes(`${logPaths("/logs", "mon-2").stdout}:\n(no output)`), empty);
+});
+
+test("tool result text: monitor started (id, logs, expiry), attached (policy, nothing replayed), stopped", () => {
+	const started = formatStarted({ id: "mon-1", description: "d", kind: "command", policy: { timeoutMs: 60_000, persistent: false }, logs: logPaths("/logs", "mon-1") });
+	assert.equal(
+		started,
+		"Monitor started (task mon-1, command, watch ends in 60s unless the job exits first — the job itself keeps running). Logs: /logs/mon-1.stdout.log (stderr: /logs/mon-1.stderr.log). " +
+		"You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply.",
+	);
+	const persistent = formatStarted({ id: "mon-2", description: "d", kind: "websocket", policy: { timeoutMs: 0, persistent: true }, logs: undefined });
+	assert.ok(persistent.startsWith("Monitor started (task mon-2, websocket, persistent — runs until monitor_stop or session end). "), persistent);
+
+	const attached = formatAttachResult({ id: "mon-1", description: "d", policy: { timeoutMs: 60_000, persistent: false }, runningMs: 12_000 });
+	assert.equal(
+		attached,
+		"Attached to job mon-1 (d, running 12s): its new output from now on is delivered as events (nothing is replayed — read the log files for earlier output), then one notice when it exits. " +
+		"Watch ends in 60s unless the job exits first — the job itself keeps running. Keep working — do not poll or sleep.",
+	);
+
+	assert.equal(formatStopped({ id: "mon-1", description: "d", kind: "job" }), "Stopped mon-1 (d): its process group was signalled (SIGTERM, SIGKILL after 5 s) and its watch ended without a notice.");
+	assert.equal(formatStopped({ id: "mon-2", description: "d", kind: "ws" }), "Stopped mon-2 (d): the WebSocket watch ended without a notice.");
 });

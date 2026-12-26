@@ -16,7 +16,7 @@ export interface Notice {
 	/** The lines this notice carries. */
 	lines: string[];
 	isFinal: boolean;
-	/** `exited …` / `timeout` / `stopped` / `error` / `socket closed` … */
+	/** `exited …` / `deadline` / `error` / `socket closed` … */
 	reason: string | undefined;
 }
 
@@ -26,6 +26,8 @@ export interface WatchCoreOptions {
 	kind: "bash" | "ws";
 	/** Log files of a bash watch; every notice names them. */
 	logs?: LogPaths;
+	/** The job's pid (bash watches), named in the deadline notice. */
+	pid?: number;
 	/** Events batching interval (default `FLUSH_INTERVAL_MS`). */
 	flushMs?: number;
 	/** Formats and sends a notice. */
@@ -39,9 +41,12 @@ export class WatchCore {
 	readonly description: string;
 	readonly kind: "bash" | "ws";
 	readonly logs: LogPaths | undefined;
+	readonly pid: number | undefined;
 	readonly startedAt = Date.now();
 	readonly events = new EventBuffer();
 	closed = false;
+	/** Why the watch ended (the final notice's reason, or the one given to `dispose`). */
+	endReason: string | undefined;
 	private readonly flushMs: number;
 	private readonly deliver: WatchCoreOptions["deliver"];
 	private readonly onEnded: WatchCoreOptions["onEnded"];
@@ -53,6 +58,7 @@ export class WatchCore {
 		this.description = options.description;
 		this.kind = options.kind;
 		this.logs = options.logs;
+		this.pid = options.pid;
 		this.flushMs = options.flushMs ?? FLUSH_INTERVAL_MS;
 		this.deliver = options.deliver;
 		this.onEnded = options.onEnded;
@@ -96,18 +102,20 @@ export class WatchCore {
 	finalize(reason: string): void {
 		if (this.closed) return;
 		this.closed = true;
+		this.endReason = reason;
 		this.clearTimers();
 		const lines = this.events.drain();
-		if (lines.length > 0 || this.events.eventCount > 0 || reason !== "stopped") {
-			this.deliver({ watch: this, lines, isFinal: true, reason });
-		}
+		this.deliver({ watch: this, lines, isFinal: true, reason });
 		this.onEnded?.(this);
 	}
 
-	/** End without any notice (session shutdown). */
-	dispose(): void {
+	/** End without any notice (monitor_stop, session shutdown); the watch is forgotten all the same. */
+	dispose(reason = "detached"): void {
+		if (this.closed) return;
 		this.closed = true;
+		this.endReason = reason;
 		this.clearTimers();
+		this.onEnded?.(this);
 	}
 
 	private scheduleFlush(): void {
