@@ -10,7 +10,7 @@
 
 import { type BashJob } from "./bash-job.ts";
 import { createBashWatch, watchBashJob, type BashWatch } from "./bash-watch.ts";
-import { JobRegistry, watchEndReason, type JobRecord } from "./jobs.ts";
+import { JobRegistry, watchEndReason, type JobExit, type JobRecord, type JobState } from "./jobs.ts";
 import { formatJobEnded, lastLines } from "./notice.ts";
 import type { LogPaths } from "./paths.ts";
 import { resolveWatchPolicy, type PolicyDefaults, type WatchPolicy, type WatchPolicyParams } from "./policy.ts";
@@ -101,7 +101,7 @@ export class MonitorRuntime {
 	 * active watch (one per job) and an ended job (its exit and last lines
 	 * instead) are answers, not throws.
 	 */
-	attach(params: MonitorAttachParams): OpResult<{ taskId: string; attached: boolean; policyRestored?: boolean; timeoutMs?: number; persistent?: boolean }> {
+	attach(params: MonitorAttachParams): OpResult<{ taskId: string; attached: boolean; policyRestored?: boolean; timeoutMs?: number; persistent?: boolean; state?: JobState; exit?: JobExit | null }> {
 		const { taskId } = params;
 		const job = this.jobs.get(taskId);
 		const handle = this.handles.get(taskId);

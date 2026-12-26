@@ -14,8 +14,9 @@
  */
 
 import { startBashJob, type BashJob } from "./bash-job.ts";
+import type { LogOffsets } from "./job.ts";
 import { exitReason } from "./notice.ts";
-import type { LogOffsets, LogPaths } from "./paths.ts";
+import type { LogPaths } from "./paths.ts";
 import { DEFAULT_POLL_MS, FileTailer } from "./tail.ts";
 import { WatchCore, type WatchCoreOptions } from "./watch-core.ts";
 

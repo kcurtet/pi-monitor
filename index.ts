@@ -1,40 +1,34 @@
 /**
  * pi-monitor — Monitor tool for pi, modeled on Claude Code's Monitor tool.
  *
- * The agent starts a watch on a shell command (each stdout line is an event,
- * exit ends the watch) or a WebSocket (each text frame is an event, close ends
- * the watch). The tool returns immediately with a taskId; events are delivered
- * later as custom messages that trigger a turn when the agent is idle.
+ * The agent starts a **job** with a shell command (each new stdout line is an
+ * event) or a **WebSocket** watch (each text frame is an event). The tool
+ * returns immediately with a taskId; events are delivered later as custom
+ * messages that trigger a turn when the agent is idle.
  *
- * A command runs as the leader of its own process group with its output appended
- * to two log files under pi's agent dir; notices are produced by tailing those
- * files and name them. Expiry / process exit send one final notification.
- * `monitor_stop` kills the whole group, `monitor_list` lists running watches.
+ * A job is a process; a watch is a subscription to its output. The watch's
+ * deadline (`timeout_ms`) ends the watch only — the job keeps running and
+ * writing to its logs, and `monitor_attach` watches it again. Only
+ * `monitor_stop` kills a job (its whole process group), silently.
  *
  * Layout: this file is the pi-facing glue (tool registration, the `/monitors`
  * command, the session hook, notice delivery). Everything else lives in ./src
- * as Node-only modules covered by `node --test` with real processes.
+ * as Node-only modules covered by `node --test` with real processes; the
+ * operations behind the tools are in ./src/runtime.ts.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-import { createBashWatch, type BashWatch } from "./src/bash-watch.ts";
 import { renderNotice } from "./src/notice.ts";
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS } from "./src/policy.ts";
-import { WatchRegistry, formatMonitorList, formatMonitorsLine, monitorListDetails } from "./src/registry.ts";
-import { createTaskIdAssigner } from "./src/task-id.ts";
-import { WatchCore, type Notice } from "./src/watch-core.ts";
-
-interface Watch {
-	core: WatchCore;
-	bash?: BashWatch;
-	ws?: WebSocket;
-}
+import { NO_MONITORS_TEXT } from "./src/registry.ts";
+import { MonitorRuntime } from "./src/runtime.ts";
+import type { OpResult } from "./src/runtime.ts";
+import type { Notice } from "./src/watch-core.ts";
 
 let pi: ExtensionAPI;
-const registry = new WatchRegistry<Watch>();
-const taskId = createTaskIdAssigner();
+const runtime = new MonitorRuntime({ deliver: notify });
 
 /** Format and deliver a notification to the agent (triggers a turn when idle). */
 function notify(notice: Notice): void {
@@ -51,64 +45,42 @@ function notify(notice: Notice): void {
 	);
 }
 
-function forget(core: WatchCore): void {
-	registry.remove(core.id);
+/** The tool result shape pi expects from an operation's text + details. */
+function toResult(result: OpResult) {
+	return { content: [{ type: "text" as const, text: result.text }], details: result.details };
 }
 
-function startBashWatch(id: string, command: string, description: string, timeoutMs: number): Watch {
-	const bash = createBashWatch({ id, description, command, timeoutMs, deliver: notify, onEnded: forget });
-	return { core: bash.core, bash };
-}
-
-function startWsWatch(id: string, url: string, description: string, timeoutMs: number): Watch {
-	const core = new WatchCore({ id, description, kind: "ws", deliver: notify, onEnded: forget });
-	const ws = new WebSocket(url);
-	ws.addEventListener("message", (ev) => {
-		const text = typeof ev.data === "string" ? ev.data : "[binary frame]";
-		for (const line of text.split("\n")) {
-			if (line.trim()) core.push(line);
-		}
-	});
-	ws.addEventListener("close", () => core.finalize("socket closed"));
-	ws.addEventListener("error", () => core.push("[socket error]"));
-	core.armDeadline(timeoutMs, () => {
-		closeSocket(ws);
-		core.finalize("timeout");
-	});
-	return { core, ws };
-}
-
-function closeSocket(ws: WebSocket | undefined): void {
-	try {
-		ws?.close();
-	} catch {
-		// already closed
-	}
-}
+const MINUTES = DEFAULT_TIMEOUT_MS / 60000;
+const HOURS = MAX_TIMEOUT_MS / 3_600_000;
+const DEADLINE_TEXT = `The deadline ends the watch only — the job keeps running and you are told how to re-attach (monitor_attach). Default ${MINUTES} minutes, max ${HOURS} h. Ignored when persistent is true.`;
 
 const MonitorParams = Type.Object(
 	{
 		command: Type.Optional(
-			Type.String({ description: "Shell command or script. Each stdout line is an event; exit ends the watch. Cannot be combined with ws." }),
+			Type.String({ description: "Shell command or script. Each new stdout line is an event; the job's exit ends the watch. Cannot be combined with ws." }),
 		),
 		ws: Type.Optional(
 			Type.String({ description: "WebSocket URL (ws:// or wss://). Each text frame is an event; socket close ends the watch. Cannot be combined with command." }),
 		),
-		description: Type.String({ description: "Short human-readable description of what is being monitored (shown in notifications)." }),
-		timeout_ms: Type.Optional(
-			Type.Number({
-				minimum: 1000,
-				description: `Kill the monitor after this deadline in ms. Default ${DEFAULT_TIMEOUT_MS}ms, max ${MAX_TIMEOUT_MS}ms. Ignored when persistent is true. You are notified at expiry and can re-arm.`,
-			}),
-		),
-		persistent: Type.Optional(Type.Boolean({ description: "Run for the lifetime of the session (no timeout). Stop it with monitor_stop." })),
+		description: Type.String({ description: "Short human-readable description of what is being monitored (shown in notifications and monitor_list)." }),
+		timeout_ms: Type.Optional(Type.Number({ minimum: 1000, description: `Watch deadline in ms. ${DEADLINE_TEXT}` })),
+		persistent: Type.Optional(Type.Boolean({ description: "No watch deadline (the watch runs until the job exits, monitor_stop or session end)." })),
 	},
 	{ $id: "MonitorParams" },
 );
 
+const MonitorAttachParams = Type.Object(
+	{
+		taskId: Type.String({ description: "ID of the job to watch (its monitor taskId, e.g. mon-1)." }),
+		timeout_ms: Type.Optional(Type.Number({ minimum: 1000, description: `Watch deadline in ms for this watch. ${DEADLINE_TEXT} Omit both policy parameters to restore the job's last watch policy.` })),
+		persistent: Type.Optional(Type.Boolean({ description: "No watch deadline for this watch. Omit both policy parameters to restore the job's last watch policy." })),
+	},
+	{ $id: "MonitorAttachParams" },
+);
+
 const MonitorStopParams = Type.Object(
 	{
-		taskId: Type.String({ description: "ID of the monitor task to stop." }),
+		taskId: Type.String({ description: 'ID of the monitor to stop, or "all" to stop every running one.' }),
 	},
 	{ $id: "MonitorStopParams" },
 );
@@ -120,93 +92,70 @@ export default function monitorExtension(api: ExtensionAPI) {
 		name: "monitor",
 		label: "Monitor",
 		description:
-			"Stream events from a background process as live notifications. Provide a shell `command` (each stdout line is an event; exit ends the watch) or a `ws` WebSocket URL (each text frame is an event; close ends the watch) — exactly one of the two. " +
+			"Start a background job and watch its output as live notifications. Provide a shell `command` (each stdout line is an event; the job's exit ends the watch) or a `ws` WebSocket (each text frame is an event; close ends the watch) — exactly one of the two. " +
 			"Use for: log tails (`tail -f`), watching a build/test run, polling until a condition (`until <check>; do sleep 2; done`), waiting for CI (`gh run watch`). " +
-			"Returns immediately with a taskId; do NOT sleep or poll afterwards — you will be notified with the events, and they may arrive while you are waiting for the user. " +
-			`Default deadline is ${DEFAULT_TIMEOUT_MS / 60000} minutes (extend with timeout_ms, max ${MAX_TIMEOUT_MS / 60000} minutes) or use persistent for session-length watches.`,
-		promptSnippet: "watch a background command or WebSocket and get notified on each event",
+			"Returns immediately with a taskId and the log paths; do NOT sleep or poll afterwards — you will be notified with the events, and they may arrive while you are waiting for the user. " +
+			`The watch ends after ${MINUTES} minutes (timeout_ms, max ${HOURS} h) or at the job's exit; the job itself keeps running — monitor_attach watches it again, monitor_stop kills it. Use persistent for a watch without a deadline.`,
+		promptSnippet: "start a background command (or WebSocket) and get notified on each event; the job outlives the watch",
 		promptGuidelines: [
 			"Do not sleep between commands that can run immediately — just run them.",
 			"To wait for a condition, use monitor with an until-loop (e.g. `until <check>; do sleep 2; done`) instead of sleeping: you get a notification when the loop exits.",
 			"For one-shot 'wait until done', prefer starting the command with monitor anyway and reacting to its exit notification.",
 			"Do not re-check a monitor: notifications arrive by themselves.",
+			"When a watch ends at its deadline the job is still running: use monitor_attach to keep receiving its output, or monitor_stop it once it is no longer needed — never start the command again for that.",
 		],
 		parameters: MonitorParams,
 		annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-		execute: async (_id, params) => {
-			const hasCmd = params.command !== undefined;
-			const hasWs = params.ws !== undefined;
-			if (hasCmd === hasWs) {
-				throw new Error("Provide exactly one of `command` or `ws`.");
-			}
-			if (params.ws !== undefined && !/^wss?:\/\//i.test(params.ws)) {
-				throw new Error("`ws` must be a ws:// or wss:// URL.");
-			}
-			const persistent = params.persistent === true;
-			const timeoutMs = persistent ? 0 : Math.min(params.timeout_ms ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
-			const id = taskId();
-			const watch = params.command !== undefined
-				? startBashWatch(id, params.command, params.description, timeoutMs)
-				: startWsWatch(id, params.ws!, params.description, timeoutMs);
-			registry.add(watch);
-			const expiry = persistent ? "persistent — runs until monitor_stop or session end" : `expires in ${Math.round(timeoutMs / 1000)}s unless the source ends first`;
-			return {
-				content: [{ type: "text", text:
-					`Monitor started (task ${watch.core.id}, ${params.command !== undefined ? "command" : "websocket"}, ${expiry}). ` +
-					"You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply." }],
-				details: { taskId: watch.core.id, kind: watch.core.kind, timeoutMs, persistent, description: watch.core.description },
-			};
-		},
+		execute: async (_id, params) => toResult(runtime.start(params)),
+	});
+
+	pi.registerTool({
+		name: "monitor_attach",
+		label: "Attach Monitor",
+		description:
+			"Watch again a job started with monitor in this session (same taskId): its new output from now on is delivered as events (nothing is replayed — the log files hold the earlier output), one notice when it exits, and the watch ends at its deadline like a fresh one. " +
+			"With neither timeout_ms nor persistent it restores the job's last watch policy. " +
+			"A job that already ended is answered with its exit info and the last lines of its logs, and no watch is created; a job with an active watch cannot get a second one.",
+		promptSnippet: "resume notifications from a job whose watch ended (deadline) or that you are not watching",
+		parameters: MonitorAttachParams,
+		annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+		execute: async (_id, params) => toResult(runtime.attach(params)),
 	});
 
 	pi.registerTool({
 		name: "monitor_stop",
 		label: "Stop Monitor",
-		description: "Stop a running monitor started with the monitor tool.",
+		description:
+			"Stop a monitor for good: a job's whole process group is killed (SIGTERM, SIGKILL after 5 s) and its watch ends without a notice; a WebSocket watch is closed. taskId \"all\" stops every running one.",
 		parameters: MonitorStopParams,
-		annotations: { destructiveHint: false },
-		execute: async (_id, params) => {
-			const watch = registry.get(params.taskId);
-			if (!watch) {
-				return { content: [{ type: "text", text: `No running monitor with taskId ${params.taskId}. Use monitor_list to see running watches.` }], details: undefined };
-			}
-			watch.bash?.stop();
-			closeSocket(watch.ws);
-			watch.core.finalize("stopped");
-			return { content: [{ type: "text", text: `Monitor ${params.taskId} (${watch.core.description}) stopped. ${watch.core.events.eventCount} events total.` }], details: { stopped: params.taskId } };
-		},
+		annotations: { destructiveHint: true },
+		execute: async (_id, params) => toResult(runtime.stop(params)),
 	});
 
 	pi.registerTool({
 		name: "monitor_list",
 		label: "List Monitors",
-		description: "List currently running monitors.",
+		description: "List the jobs of this session — running first, each with its watch status (attached, or ended and why) and the exit of the ended ones — plus the WebSocket watches.",
 		parameters: Type.Object({}, { $id: "MonitorListParams" }),
 		annotations: { readOnlyHint: true },
-		execute: async () => {
-			const list = registry.list().map((w) => w.core);
-			return { content: [{ type: "text", text: formatMonitorList(list) }], details: { watches: monitorListDetails(list) } };
-		},
+		execute: async () => toResult(runtime.list()),
 	});
 
 	pi.registerCommand("monitors", {
-		description: "List running monitors",
+		description: "List jobs and watches",
 		handler: async (_args, ctx) => {
-			const list = registry.list();
-			if (list.length === 0) {
+			const lines = runtime.lines();
+			if (lines.length === 0) {
 				ctx.ui.notify("No running monitors", "info");
 				return;
 			}
-			for (const w of list) ctx.ui.notify(formatMonitorsLine(w.core), "info");
+			for (const line of lines) ctx.ui.notify(line, "info");
 		},
 	});
 
 	pi.on("session_shutdown", async () => {
-		for (const watch of registry.list()) {
-			watch.core.dispose(); // suppress final notification on shutdown
-			if (watch.bash) watch.bash.dispose();
-			else closeSocket(watch.ws);
-		}
-		registry.clear();
+		runtime.shutdown();
 	});
 }
+
+export { NO_MONITORS_TEXT };

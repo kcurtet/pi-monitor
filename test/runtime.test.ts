@@ -201,7 +201,7 @@ test("AC (f): a running job and an ended job → monitor_list lists the running 
 	assert.equal(list.text.split("\n").length, 2);
 	assert.match(list.text, /^- mon-2 \[bash\] server — running \d+s, watch attached\n- mon-1 \[bash\] build — exit 0 after \d+s, watch ended\(exit\)$/);
 	assert.equal(list.details.jobs[0].taskId, "mon-2");
-	assert.equal(list.details.jobs[1].exit.code, 0);
+	assert.equal(list.details.jobs[1].exit?.code, 0);
 	assert.equal(list.details.watches.length, 0);
 	h.rt.stop({ taskId: "all" });
 });
