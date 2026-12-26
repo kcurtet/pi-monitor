@@ -60,10 +60,16 @@ export function formatElapsed(ms: number): string {
 	return `${Math.floor(total / 3600)}h ${String(Math.floor((total % 3600) / 60)).padStart(2, "0")}m`;
 }
 
-/** The description on one line, at most `max` characters (the last one is `…` when it was cut). */
+/**
+ * The description on one line, at most `max` **characters** (code points),
+ * the last one being `…` when it was cut. Cutting by code units would
+ * split a surrogate pair and leave a lone high surrogate before the
+ * ellipsis (an emoji is two units, one character).
+ */
 export function shortDescription(description: string, max = FOOTER_DESCRIPTION_CHARS): string {
 	const flat = description.replace(/\s+/g, " ").trim();
-	return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+	const chars = Array.from(flat);
+	return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : flat;
 }
 
 const TONE_ORDER: Record<FooterTone, number> = { error: 0, warning: 1, dim: 2 };

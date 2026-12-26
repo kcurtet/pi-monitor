@@ -106,6 +106,25 @@ test("description: cut to 20 characters with …; tabs and newlines become one s
 	assert.equal(formatFooter([job("mon-1", { description: "run the whole integration suite" })], T0)!.text, "monitor 1 running · mon-1 run the whole integ… 0s");
 });
 
+test("description: the cut is on characters (code points), never inside a surrogate pair — 11 emoji are 11 characters, a longer emoji run is cut whole", () => {
+	const emoji = "😀".repeat(11);
+	assert.equal(shortDescription(emoji), emoji, "11 characters fit in 20: nothing to cut");
+	assert.ok(shortDescription(emoji).isWellFormed());
+	const long = "😀".repeat(30);
+	const cut = shortDescription(long);
+	assert.equal(cut, `${"😀".repeat(19)}…`);
+	assert.ok(cut.isWellFormed(), "no lone high surrogate before the ellipsis");
+	assert.equal(Array.from(cut).length, 20);
+	const bmp = "⛔".repeat(21);
+	assert.equal(shortDescription(bmp), `${"⛔".repeat(19)}…`);
+	assert.ok(shortDescription(bmp).isWellFormed());
+	// An emoji right at the old code-unit edge (19 units): it is the 19th character and is kept whole, or dropped whole.
+	assert.equal(shortDescription(`${"a".repeat(18)}😀bbbbb`), `${"a".repeat(18)}😀…`);
+	assert.equal(shortDescription(`${"a".repeat(19)}😀bbbb`), `${"a".repeat(19)}…`);
+	assert.ok(shortDescription(`${"a".repeat(18)}😀bbbbb`).isWellFormed());
+	assert.equal(formatFooter([job("mon-1", { description: long })], T0)!.text, `monitor 1 running · mon-1 ${"😀".repeat(19)}… 0s`);
+});
+
 test("paintFooter: each segment gets its own tone through the injected colour function; the plain text is the segments joined", () => {
 	const line = formatFooter([job("mon-1", { blocked: true }), job("mon-2")], T0)!;
 	assert.equal(line.segments.map((s) => s.text).join(""), line.text);
