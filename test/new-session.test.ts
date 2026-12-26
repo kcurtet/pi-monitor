@@ -249,6 +249,21 @@ test("after /new the TTL timer is armed by the new session: a job started there 
 	}
 });
 
+test("a job that ended while nobody watched does not stay `running` in the new session's footer until the next /new: the footer's own tick records it (exit unknown, on disk) — no tool call needed", { timeout: 20_000 }, async () => {
+	const { a, b, first } = await newSession(await loadGlue()); // A started `sleep 1` and was shut down; B reconciled while it still ran
+	try {
+		await pgidOf(b, first); // the pgid for the teardown: the one tool call, made while the job is alive
+		await waitFor(() => (b.statuses.at(-1)?.text?.includes(`${first} before new exit unknown`) ? true : undefined), "the footer of session B to show the outcome by its own tick", 6_000);
+		const record = jobOnDisk(first);
+		assert.equal(record?.state, "exited", `recorded by the tick — jobs.json has: ${idsOnDisk()}`);
+		assert.deepEqual(record.exit, { code: null, signal: null });
+		assert.equal(b.messages.filter((sent) => sent.message.customType === "monitor-event").length, 0, "no watch, no notice: nobody was told, the footer simply stopped lying");
+	} finally {
+		await b.shutdown();
+		await a.shutdown();
+	}
+});
+
 test("README: /new, /resume and /fork are documented as session switches — the jobs stay and the new session works as on startup", () => {
 	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
 	const section = readme.slice(readme.indexOf("## What happens across restarts"), readme.indexOf("## Development"));

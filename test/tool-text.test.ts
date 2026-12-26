@@ -36,6 +36,11 @@ test("monitor_attach's description says a blocked job is reported as such", () =
 	assert.match(MONITOR_ATTACH_DESCRIPTION, /::monitor-blocked::|question/);
 });
 
+test("monitor_attach's description says a job of another session is checked when it is listed or attached (a stale `running` is not a bug: one whose process is gone is recorded `exit unknown`)", () => {
+	assert.match(MONITOR_ATTACH_DESCRIPTION, /checked when it is listed[^.]*or attached/);
+	assert.match(MONITOR_ATTACH_DESCRIPTION, /exit unknown/);
+});
+
 test("the glue registers exactly these strings (index.ts cannot be imported here: it loads pi)", () => {
 	const glue = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
 	assert.match(glue, /description:\s*MONITOR_DESCRIPTION,/);
