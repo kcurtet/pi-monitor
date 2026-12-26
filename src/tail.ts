@@ -26,6 +26,40 @@ export interface FileTailerOptions {
 	startAt?: number;
 }
 
+/** At most this many bytes are read from the end of a file to answer "its last lines" (a huge log must not stall the session). */
+export const MAX_TAIL_BYTES = 64 * 1024;
+
+/**
+ * The last `MAX_TAIL_BYTES` of a file as text, for `lastLines()` (pure). When
+ * the read starts past byte 0 the first, necessarily partial, line is dropped.
+ * A missing or unreadable file is an empty string — never an exception.
+ */
+export function readLastLines(path: string, maxBytes = MAX_TAIL_BYTES): string {
+	let size: number;
+	try {
+		size = statSync(path).size;
+	} catch {
+		return "";
+	}
+	const start = Math.max(0, size - maxBytes);
+	const buffer = Buffer.alloc(size - start);
+	let read = 0;
+	try {
+		const fd = openSync(path, "r");
+		try {
+			read = readSync(fd, buffer, 0, buffer.length, start);
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		return "";
+	}
+	const text = buffer.subarray(0, read).toString("utf8");
+	if (start === 0) return text;
+	const newline = text.indexOf("\n");
+	return newline < 0 ? "" : text.slice(newline + 1);
+}
+
 export class FileTailer {
 	readonly path: string;
 	private readonly onLine: (line: string) => void;
