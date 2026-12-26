@@ -7,6 +7,11 @@
  * flag (`./blocked.ts`) lives on its record: it is the job's state, scanned
  * whether or not a watch is attached, and goes down when the job ends. The
  * stalled flag is **not** here: it is a watch's (a policy, `./stall-timer.ts`).
+ *
+ * Durable records (spec R3): every record carries its TTL and the time of
+ * its last change (`updatedAt`) — the registry file (`./registry-file.ts`)
+ * merges record by record on that stamp, so two sessions sharing the file
+ * never lose each other's jobs.
  */
 
 import { notBlocked, type BlockedFlag } from "./blocked.ts";
@@ -14,6 +19,11 @@ import type { LogPaths } from "./paths.ts";
 import type { WatchPolicy } from "./policy.ts";
 
 export type JobState = "running" | "exited" | "killed";
+
+export type JobKillReason = "stopped" | "ttl";
+
+/** The exit of a job that was not watched to its end (its process was gone at a session start): code and signal unknown. */
+export const UNKNOWN_EXIT: JobExit = Object.freeze({ code: null, signal: null });
 
 /** How a process ended: its exit code, or the signal that killed it. */
 export interface JobExit {
@@ -39,6 +49,12 @@ export interface JobRecord {
 	logs: LogPaths;
 	/** The last watch policy used on the job: what `monitor_attach` restores. */
 	policy: WatchPolicy;
+	/** The job's TTL from its start: at `startedAt + ttlMs` the job is killed (spec R3, D1). Absent on an older record = the default. */
+	ttlMs?: number;
+	/** Why a `killed` job was killed: `monitor_stop` (`stopped`) or its TTL (`ttl`). */
+	killReason?: JobKillReason;
+	/** When the record last changed (ms): the registry file's merge key — the higher wins. */
+	updatedAt?: number;
 	/** Raised by a `::monitor-blocked::` line, lowered by any later one; never up once the job ended. */
 	blocked: BlockedFlag;
 	watch: WatchStatus;
@@ -53,11 +69,26 @@ export class JobRegistry {
 	private readonly jobs = new Map<string, JobRecord>();
 
 	add(job: JobRecord): void {
+		if (job.updatedAt === undefined) job.updatedAt = Date.now();
 		this.jobs.set(job.id, job);
 	}
 
 	get(id: string): JobRecord | undefined {
 		return this.jobs.get(id);
+	}
+
+	has(id: string): boolean {
+		return this.jobs.has(id);
+	}
+
+	remove(id: string): void {
+		this.jobs.delete(id);
+	}
+
+	/** Replaces every record (the registry file was reloaded and merged): the records are plain data, the process handles are the runtime's. */
+	replaceAll(jobs: readonly JobRecord[]): void {
+		this.jobs.clear();
+		for (const job of jobs) this.jobs.set(job.id, job);
 	}
 
 	/** Running jobs first, then the ended ones; each group in start order. */
@@ -84,34 +115,53 @@ export class JobRegistry {
 		const job = this.jobs.get(id);
 		if (!job || job.state === "exited") return;
 		job.exit = exit;
+		job.updatedAt = at;
 		job.blocked = notBlocked(); // nobody can answer a process that is gone
 		if (job.state === "killed") return;
 		job.state = "exited";
 		job.endedAt = at;
+		job.updatedAt = at;
 	}
 
-	/** `monitor_stop` signalled the group: the job is over, whatever it does with the signal. */
-	recordKilled(id: string, at: number = Date.now()): void {
+	/** `monitor_stop` or the TTL signalled the group: the job is over, whatever it does with the signal. */
+	recordKilled(id: string, at: number = Date.now(), reason: JobKillReason = "stopped"): void {
 		const job = this.jobs.get(id);
 		if (!job || job.state !== "running") return;
 		job.state = "killed";
+		job.killReason = reason;
 		job.endedAt = at;
+		job.updatedAt = at;
 		job.blocked = notBlocked();
 	}
 
-	setPolicy(id: string, policy: WatchPolicy): void {
+	/** The record changed outside the mutators (the blocked flag): stamps it, so the registry file's merge can tell. */
+	touch(id: string, at: number = Date.now()): void {
 		const job = this.jobs.get(id);
-		if (job) job.policy = policy;
+		if (job) job.updatedAt = at;
 	}
 
-	watchAttached(id: string): void {
+	setPolicy(id: string, policy: WatchPolicy, at: number = Date.now()): void {
 		const job = this.jobs.get(id);
-		if (job) job.watch = { status: "attached" };
+		if (job) {
+			job.policy = policy;
+			job.updatedAt = at;
+		}
 	}
 
-	watchEnded(id: string, reason: string): void {
+	watchAttached(id: string, at: number = Date.now()): void {
 		const job = this.jobs.get(id);
-		if (job) job.watch = { status: "ended", reason };
+		if (job) {
+			job.watch = { status: "attached" };
+			job.updatedAt = at;
+		}
+	}
+
+	watchEnded(id: string, reason: string, at: number = Date.now()): void {
+		const job = this.jobs.get(id);
+		if (job) {
+			job.watch = { status: "ended", reason };
+			job.updatedAt = at;
+		}
 	}
 
 	clear(): void {

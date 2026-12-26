@@ -112,7 +112,7 @@ test("monitor_list text: running job first with its watch status, the ended job 
 	const running = record("mon-2", { description: "ticker" });
 	const ended = record("mon-1", { description: "build", state: "exited", exit: { code: 0, signal: null }, endedAt: T0 + 3_000, watch: { status: "ended", reason: "exit" } });
 	const detached = record("mon-3", { description: "tail", watch: { status: "ended", reason: "deadline" } });
-	const killed = record("mon-4", { description: "server", state: "killed", exit: { code: null, signal: "SIGTERM" }, endedAt: T0 + 10_000, watch: { status: "ended", reason: "stopped" } });
+	const killed = record("mon-4", { description: "server", state: "killed", killReason: "stopped", exit: { code: null, signal: "SIGTERM" }, endedAt: T0 + 10_000, watch: { status: "ended", reason: "stopped" } });
 	const signalled = record("mon-5", { description: "oom", state: "exited", exit: { code: null, signal: "SIGKILL" }, endedAt: T0 + 9_000, watch: { status: "ended", reason: "exit" } });
 	const jobs = new JobRegistry();
 	for (const job of [ended, killed, running, signalled, detached]) jobs.add(job);
@@ -122,7 +122,7 @@ test("monitor_list text: running job first with its watch status, the ended job 
 		"- mon-2 [bash] ticker — running 40s, watch attached",
 		"- mon-3 [bash] tail — running 40s, watch ended(deadline)",
 		"- mon-1 [bash] build — exit 0 after 3s, watch ended(exit)",
-		"- mon-4 [bash] server — killed after 10s, watch ended(stopped)",
+		"- mon-4 [bash] server — killed(stopped) after 10s, watch ended(stopped)",
 		"- mon-5 [bash] oom — signal SIGKILL after 9s, watch ended(exit)",
 	].join("\n"));
 	assert.equal(formatMonitorList([], [], now), "No running monitors.");
@@ -155,7 +155,7 @@ test("monitor_list text: a blocked job shows `blocked: <question>` on its line a
 	jobs.watchEnded("mon-1", "deadline");
 	assert.equal(formatMonitorList(jobs.list(), [], now), "- mon-1 [bash] deploy — running 12s, blocked: Again?, watch ended(deadline)", "the flag is the job's, not the watch's");
 	jobs.recordKilled("mon-1", T0 + 13_000);
-	assert.equal(formatMonitorList(jobs.list(), [], now), "- mon-1 [bash] deploy — killed after 13s, watch ended(deadline)", "an ended job is never blocked");
+	assert.equal(formatMonitorList(jobs.list(), [], now), "- mon-1 [bash] deploy — killed(stopped) after 13s, watch ended(deadline)", "an ended job is never blocked");
 	const details = monitorListDetails(jobs.list(), [], now).jobs[0];
 	assert.equal(details.blocked, false);
 	assert.equal("question" in details, false, "no question once the flag is down");
@@ -191,6 +191,6 @@ test("monitor_list text: a stalled job — the flag is the watch's, given to the
 	assert.equal(formatMonitorList(jobs.list(), [], now, () => false), "- mon-1 [bash] test — running 12s, watch attached", "the watch ended → the runtime passes false");
 	assert.equal(formatJobMonitorsLine(job, 3, now, true), "- mon-1 [bash] test — running 12s, stalled, watch attached · 3 events · " + job.logs.stdout + " · " + job.logs.stderr);
 	jobs.recordKilled("mon-1", T0 + 13_000);
-	assert.match(formatMonitorList(jobs.list(), [], now, () => true), /killed after 13s, stalled, watch attached$/, "the text prints what it is given: the guard against an ended job is the runtime's (it passes false)");
+	assert.match(formatMonitorList(jobs.list(), [], now, () => true), /killed\(stopped\) after 13s, stalled, watch attached$/, "the text prints what it is given: the guard against an ended job is the runtime's (it passes false)");
 	assert.equal("stalled" in job, false, "the record carries no stalled field");
 });

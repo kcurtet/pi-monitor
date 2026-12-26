@@ -7,6 +7,7 @@
  */
 
 import { questionText } from "./blocked.ts";
+import { formatElapsed } from "./footer.ts";
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, type WatchPolicy } from "./policy.ts";
 import type { LogPaths } from "./paths.ts";
 
@@ -23,7 +24,7 @@ export const MONITOR_DESCRIPTION =
 	"Start a background job and watch its output as live notifications. Provide a shell `command` (each stdout line is an event; the job's exit ends the watch) or a `ws` WebSocket (each text frame is an event; close ends the watch) — exactly one of the two. " +
 	"Use for: log tails (`tail -f`), watching a build/test run, polling until a condition (`until <check>; do sleep 2; done`), waiting for CI (`gh run watch`). " +
 	"Returns immediately with a taskId and the log paths; do NOT sleep or poll afterwards — you will be notified with the events, and they may arrive while you are waiting for the user. " +
-	`The watch ends after ${MINUTES} minutes (timeout_ms, max ${HOURS} h) or at the job's exit; the job itself keeps running — monitor_attach watches it again, monitor_stop kills it. Use persistent for a watch without a deadline. ` +
+	`The watch ends after ${MINUTES} minutes (timeout_ms, max ${HOURS} h, never beyond the job's TTL) or at the job's exit; the job itself keeps running — monitor_attach watches it again, monitor_stop kills it. Use persistent for a watch without a deadline. The job lives at most its TTL (ttl_ms, default 24 h): at expiry it is killed and recorded killed(ttl). Jobs outlive the session: a later session lists them (monitor_list) and can attach to or stop them. ` +
 	"Events are batched: a notice goes out 2 s after the last new line, at most 30 s after the first pending one. For a chatty job use notifyOn (a regular expression: only matching lines become events; everything still goes to the log files), untilExit (no events notices at all — only the exit, deadline, blocked and stalled ones), or both. " +
 	"stallMs (opt-in) adds a stalled notice when the job prints nothing for that long; the job is never killed for it and the flag clears when it prints again. Leave it off for jobs that are legitimately silent (an until-loop with sleep, a polling `gh run watch`). " +
 	"The job's stdin is closed: a command that needs a human decision cannot ask. Prefer non-interactive flags (`--yes`, `--force`, `DEBIAN_FRONTEND=noninteractive`) or ask the user to run the step. " +
@@ -45,24 +46,25 @@ export const MONITOR_GUIDELINES = [
 
 /** The `monitor_attach` tool description. */
 export const MONITOR_ATTACH_DESCRIPTION =
-	"Watch again a job started with monitor in this session (same taskId): its new output from now on is delivered as events (nothing is replayed — the log files hold the earlier output), one notice when it exits, and the watch ends at its deadline like a fresh one. " +
+	"Watch again a job of the registry (same taskId) — one this session started, or one still running from an earlier pi session or another pi sharing the registry: its new output from now on is delivered as events (nothing is replayed — the log files hold the earlier output), one notice when it exits, and the watch ends at its deadline like a fresh one. " +
 	"It takes the same policy parameters as monitor — timeout_ms, persistent, notifyOn, untilExit, stallMs; with none of them it restores the job's last watch policy, and with any of them the others take their defaults. " +
 	"A job that is blocked (it printed `::monitor-blocked:: <question>` and is waiting for a person) is reported as such in the result, with its question. " +
 	"A job that already ended is answered with its exit info and the last lines of its logs, and no watch is created; a job with an active watch cannot get a second one.";
 
 /** `…watch ends in 60s unless the job exits first — the job itself keeps running` / `…persistent — …`. */
 export function formatWatchExpiry(policy: WatchPolicy, noun: "job" | "source" = "job"): string {
-	if (policy.persistent) return `persistent — runs until monitor_stop or session end`;
+	if (policy.persistent) return noun === "job" ? `persistent — no watch deadline; the job ends at its exit, monitor_stop or its TTL` : `persistent — runs until monitor_stop or session end`;
 	return `watch ends in ${seconds(policy.timeoutMs)}s unless the ${noun} exits first — the job itself keeps running`;
 }
 
-export function formatStarted(view: { id: string; description: string; kind: "command" | "websocket"; policy: WatchPolicy; logs: LogPaths | undefined }): string {
-	const expiry = view.policy.persistent ? formatWatchExpiry(view.policy) : formatWatchExpiry(view.policy, view.kind === "command" ? "job" : "source");
+export function formatStarted(view: { id: string; description: string; kind: "command" | "websocket"; policy: WatchPolicy; logs: LogPaths | undefined; ttlMs?: number }): string {
+	const expiry = formatWatchExpiry(view.policy, view.kind === "command" ? "job" : "source");
 	const logs = view.logs ? ` Logs: ${view.logs.stdout} (stderr: ${view.logs.stderr}).` : "";
+	const ttl = view.ttlMs === undefined ? "" : ` The job itself is killed after ${formatElapsed(view.ttlMs)} (its TTL, ttl_ms).`;
 	const what = view.policy.untilExit
 		? "You will be notified when it exits, at the deadline, and if it blocks or stalls — not on each event (untilExit). Keep working — do not poll or sleep. A notice may arrive while you are waiting for the user — it is not their reply."
 		: "You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply.";
-	return `Monitor started (task ${view.id}, ${view.kind}, ${expiry}).${logs} ${what}${formatQuietPolicy(view.policy, view.kind)}`;
+	return `Monitor started (task ${view.id}, ${view.kind}, ${expiry}).${ttl}${logs} ${what}${formatQuietPolicy(view.policy, view.kind)}`;
 }
 
 /**

@@ -6,7 +6,7 @@
  */
 
 import { questionText } from "./blocked.ts";
-import type { JobExit, JobRecord, JobState, WatchStatus } from "./jobs.ts";
+import type { JobExit, JobKillReason, JobRecord, JobState, WatchStatus } from "./jobs.ts";
 import { MONITORS_TAIL_LINES } from "./notice.ts";
 import type { LogPaths } from "./paths.ts";
 import type { WatchCore } from "./watch-core.ts";
@@ -54,13 +54,15 @@ export interface JobStateView {
 	exit: JobExit | undefined;
 	startedAt: number;
 	endedAt: number | undefined;
+	/** Why a killed job was killed (`stopped` / `ttl`); absent = plain `killed`. */
+	killReason?: JobKillReason;
 }
 
-/** `running 12s` · `exit 0 after 3s` · `signal SIGKILL after 9s` · `killed after 10s`. */
+/** `running 12s` · `exit 0 after 3s` · `exit unknown after 3s` · `signal SIGKILL after 9s` · `killed(stopped) after 10s` · `killed(ttl) after 10s`. */
 export function formatJobState(job: JobStateView, now = Date.now()): string {
 	if (job.state === "running") return `running ${seconds(now - job.startedAt)}s`;
 	const after = `after ${seconds((job.endedAt ?? now) - job.startedAt)}s`;
-	if (job.state === "killed") return `killed ${after}`;
+	if (job.state === "killed") return `killed${job.killReason ? `(${job.killReason})` : ""} ${after}`;
 	if (job.exit?.signal) return `signal ${job.exit.signal} ${after}`;
 	return `exit ${job.exit?.code ?? "unknown"} ${after}`;
 }
@@ -139,6 +141,7 @@ export function monitorListDetails(jobs: JobRecord[], wsWatches: WatchCore[], no
 			pid: job.pid,
 			pgid: job.pgid,
 			exit: job.exit ?? null,
+			...(job.killReason ? { killReason: job.killReason } : {}),
 			secondsRunning: job.state === "running" ? seconds(now - job.startedAt) : seconds((job.endedAt ?? now) - job.startedAt),
 			watch: formatWatchStatus(job.watch),
 			blocked: job.blocked.blocked,

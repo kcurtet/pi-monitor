@@ -9,13 +9,16 @@
  * log (raw — the `[stderr] ` tag of the notices is the watch's business) is
  * handed to the `onLine` subscribers, so what is job-level (the blocked flag)
  * is seen whether or not a watch is attached, and a watch is only a
- * subscription (`./bash-watch.ts`).
+ * subscription (`./bash-watch.ts`). `observeJob` gives a job started by
+ * another runtime (an earlier pi session, another pi sharing the registry)
+ * the same surface, so attach, stop and the TTL work on it unchanged.
  */
 
 import { startJob, killJobGroup, groupAlive, KILL_ESCALATE_MS, type Job, type LogOffsets } from "./job.ts";
 import type { JobExit } from "./jobs.ts";
 import { logDirectory, logPaths, type LogPaths } from "./paths.ts";
 import { DEFAULT_POLL_MS, FileTailer } from "./tail.ts";
+import { statSync } from "node:fs";
 
 /** Either log file of a job. */
 export type JobStream = "stdout" | "stderr";
@@ -61,6 +64,12 @@ export interface BashJob {
 	flushPartials(): Partial<Record<JobStream, string>>;
 	/** SIGTERM the group, SIGKILL after the escalation. Idempotent; nothing to signal when the job never started. */
 	kill(): void;
+	/**
+	 * Stop observing — no more lines, no exit report, no polling — without
+	 * touching the process (a session shutdown: the job outlives the
+	 * runtime). Idempotent; `running` stays as it was.
+	 */
+	release(): void;
 }
 
 export function startBashJob(options: BashJobOptions): BashJob {
@@ -73,6 +82,7 @@ export function startBashJob(options: BashJobOptions): BashJob {
 	let cancelEscalation: (() => void) | undefined;
 	let tailOut: FileTailer | undefined;
 	let tailErr: FileTailer | undefined;
+	let released = false;
 	const tailers = (): FileTailer[] => (tailOut && tailErr ? [tailOut, tailErr] : []);
 	const emit = (line: string, stream: JobStream): void => {
 		for (const handler of lineHandlers) handler(line, stream);
@@ -113,6 +123,17 @@ export function startBashJob(options: BashJobOptions): BashJob {
 			cancelEscalation?.();
 			cancelEscalation = killJobGroup(job.pgid, escalateMs);
 		},
+		release() {
+			released = true;
+			for (const tailer of tailers()) tailer.stop();
+			exitHandlers.clear();
+			lineHandlers.clear();
+			// The exit is the next session's reconcile to record; the `error` listener stays (an unlistened error
+			// would be uncaught). The child handle is unref'd: a job meant to outlive pi must not keep pi's event
+			// loop alive — a headless `pi -p` that started a persistent job otherwise never exits (seen in #8's smoke).
+			job?.child.removeAllListeners("close");
+			job?.child.unref();
+		},
 	};
 
 	try {
@@ -130,7 +151,7 @@ export function startBashJob(options: BashJobOptions): BashJob {
 	// A later tick, not now: whoever spawned the job subscribes to its lines synchronously
 	// (the starting watch, the runtime's blocked flag) and must be in place before the first poll.
 	setImmediate(() => {
-		if (!running) return;
+		if (!running || released) return;
 		for (const tailer of tailers()) tailer.start(options.pollMs ?? DEFAULT_POLL_MS);
 	});
 
@@ -150,6 +171,110 @@ export function startBashJob(options: BashJobOptions): BashJob {
 		for (const handler of exitHandlers) handler({ code, signal });
 		// The job is gone and reported: nothing left to read for it.
 		for (const tailer of tailers()) tailer.stop();
+	});
+	return bashJob;
+}
+
+/** What `observeJob` needs: a job started by another runtime (an earlier pi session, or another pi sharing the registry). */
+export interface ObserveJobOptions {
+	id: string;
+	pid: number;
+	pgid: number;
+	logs: LogPaths;
+	/** Polling interval of the logs and of the liveness check (default `DEFAULT_POLL_MS`). */
+	pollMs?: number;
+	/** SIGKILL follows SIGTERM after this long (default `KILL_ESCALATE_MS`). */
+	escalateMs?: number;
+}
+
+function sizeOf(path: string): number {
+	try {
+		return statSync(path).size;
+	} catch {
+		return 0;
+	}
+}
+
+/**
+ * A `BashJob` for a process this runtime did not start (its pid and group
+ * live in the registry record): the same surface as `startBashJob`'s, so a
+ * watch, a stop or the TTL work on it unchanged. It reads the logs from
+ * their current end (nothing is replayed), polls the group's liveness on
+ * the same interval, and reports the exit as unknown — the exit code of a
+ * process that is not our child cannot be had. Liveness is the group's: a
+ * leader that exited while a background child of `&` lives keeps the job
+ * "running" until the whole group is gone.
+ */
+export function observeJob(options: ObserveJobOptions): BashJob {
+	const { pid, pgid, logs } = options;
+	const escalateMs = options.escalateMs ?? KILL_ESCALATE_MS;
+	const exitHandlers = new Set<(exit: JobExit) => void>();
+	const lineHandlers = new Set<(line: string, stream: JobStream) => void>();
+	let running = pgid > 0 && groupAlive(pgid);
+	let cancelEscalation: (() => void) | undefined;
+	let timer: ReturnType<typeof setInterval> | undefined;
+	const emit = (line: string, stream: JobStream): void => {
+		for (const handler of lineHandlers) handler(line, stream);
+	};
+	const offsets = { stdout: sizeOf(logs.stdout), stderr: sizeOf(logs.stderr) };
+	const tailOut = new FileTailer(logs.stdout, (line) => emit(line, "stdout"), { startAt: offsets.stdout });
+	const tailErr = new FileTailer(logs.stderr, (line) => emit(line, "stderr"), { startAt: offsets.stderr });
+	const check = (): void => {
+		if (running && groupAlive(pgid)) return;
+		if (!running) return;
+		running = false;
+		for (const tailer of [tailOut, tailErr]) tailer.poll(); // what is on disk joins the exit notice
+		cancelEscalation?.();
+		cancelEscalation = undefined;
+		if (timer) clearInterval(timer);
+		timer = undefined;
+		for (const handler of exitHandlers) handler({ code: null, signal: null });
+		for (const tailer of [tailOut, tailErr]) tailer.stop();
+	};
+	const bashJob: BashJob = {
+		pid,
+		pgid,
+		logs,
+		offsets,
+		get running() {
+			return running;
+		},
+		onExit(handler) {
+			exitHandlers.add(handler);
+			return () => exitHandlers.delete(handler);
+		},
+		onLine(handler) {
+			lineHandlers.add(handler);
+			return () => lineHandlers.delete(handler);
+		},
+		pollNow() {
+			for (const tailer of [tailOut, tailErr]) tailer.poll();
+		},
+		flushPartials() {
+			const out = tailOut.flushPartial();
+			const err = tailErr.flushPartial();
+			return { ...(out !== undefined ? { stdout: out } : {}), ...(err !== undefined ? { stderr: err } : {}) };
+		},
+		kill() {
+			if (pgid <= 0) return;
+			cancelEscalation?.();
+			cancelEscalation = killJobGroup(pgid, escalateMs);
+		},
+		release() {
+			running = false;
+			if (timer) clearInterval(timer);
+			timer = undefined;
+			for (const tailer of [tailOut, tailErr]) tailer.stop();
+			exitHandlers.clear();
+			lineHandlers.clear();
+		},
+	};
+	setImmediate(() => {
+		if (!running) return;
+		for (const tailer of [tailOut, tailErr]) tailer.start(options.pollMs ?? DEFAULT_POLL_MS);
+		timer = setInterval(check, options.pollMs ?? DEFAULT_POLL_MS);
+		timer.unref?.();
+		check();
 	});
 	return bashJob;
 }

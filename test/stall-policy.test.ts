@@ -84,6 +84,6 @@ test("monitor_attach on a silent job starts a fresh stall window: not stalled at
 	assert.equal(h.stalled().length, 4, "one notice per silence, per watch");
 	await h.stopAll();
 	assert.equal(stalledFlag(h), false, "gone with the watch the stop ended");
-	assert.match(h.rt.list().text, /^- mon-1 \[bash\] server — killed after \d+s, watch ended\(stopped\)$/);
+	assert.match(h.rt.list().text, /^- mon-1 \[bash\] server — killed\(stopped\) after \d+s, watch ended\(stopped\)$/);
 });
 

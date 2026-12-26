@@ -6,16 +6,27 @@
  * records (`./jobs.ts`) and build the text (`./registry.ts`, `./results.ts`,
  * `./notice.ts`); this module wires processes (`./bash-job.ts`,
  * `./bash-watch.ts`) and only gets `deliver` injected by the glue.
+ *
+ * Durable (spec R3): the records live in `jobs.json` beside the logs
+ * (`./registry-store.ts`, data in the pure `./registry-file.ts`), saved on
+ * every change and merged by record with whatever another pi session wrote.
+ * `shutdown()` detaches the watches and never kills — the jobs outlive the
+ * session; `reconcile()`, called at every `session_start`, reloads the file,
+ * checks each running job (dead → `exited(unknown)`, blocked replay, TTL),
+ * prunes the old terminal jobs and returns the `detached-jobs` notice.
  */
 
-import { type BashJob, type JobStream } from "./bash-job.ts";
+import { observeJob, type BashJob, type JobStream } from "./bash-job.ts";
+import { groupAlive } from "./job.ts";
 import { createBashWatch, STDERR_TAG, watchBashJob, type BashWatch } from "./bash-watch.ts";
 import { feedLine, notBlocked } from "./blocked.ts";
 import { formatFooter, type FooterJob } from "./footer.ts";
-import { JobRegistry, watchEndReason, type JobExit, type JobRecord, type JobState } from "./jobs.ts";
-import { formatJobEnded, lastLines, tailLines } from "./notice.ts";
-import type { LogPaths } from "./paths.ts";
-import { isEventLine, resolveWatchPolicy, type PolicyDefaults, type WatchPolicy, type WatchPolicyParams } from "./policy.ts";
+import { JobRegistry, UNKNOWN_EXIT, watchEndReason, type JobExit, type JobKillReason, type JobRecord, type JobState } from "./jobs.ts";
+import { formatDetachedJobs, formatJobEnded, lastLines, tailLines } from "./notice.ts";
+import { logDirectory, type LogPaths } from "./paths.ts";
+import { DEFAULT_TTL_MS, isEventLine, resolveTtlMs, resolveWatchPolicy, type PolicyDefaults, type TtlParams, type WatchPolicy, type WatchPolicyParams } from "./policy.ts";
+import { detachedWatch, emptyRegistry, isPastTtl, merge, prunable, replayBlocked, replayLines, type RegistryFile } from "./registry-file.ts";
+import { createRegistryStore, type RegistryStore } from "./registry-store.ts";
 import { formatJobState, formatJobMonitorsLine, formatJobTail, formatMonitorList, formatWsLine, monitorListDetails, WatchRegistry } from "./registry.ts";
 import { formatAttachResult, formatStarted, formatStopped } from "./results.ts";
 import { readLastLines } from "./tail.ts";
@@ -40,9 +51,11 @@ export interface MonitorRuntimeOptions {
 	defaultTimeoutMs?: number;
 	/** Called whenever a job is added (its record exists by then) — the footer starts watching from there. */
 	onJobsChanged?: () => void;
+	/** Arms a one-shot timer and returns its cancel function (default: an unref'd `setTimeout`). The job TTLs go through it, so a test can fire them. */
+	setTimer?: (callback: () => void, ms: number) => () => void;
 }
 
-export interface MonitorStartParams extends WatchPolicyParams {
+export interface MonitorStartParams extends WatchPolicyParams, TtlParams {
 	command?: string;
 	ws?: string;
 	description: string;
@@ -71,8 +84,22 @@ interface Watch {
 export class MonitorRuntime {
 	readonly jobs = new JobRegistry();
 	readonly watches = new WatchRegistry<Watch>();
-	/** The process handle of every job started in this runtime, watched or not. */
+	/** The process handle of every job started in this runtime (or observed by it: a job of another session it attached to or stopped), watched or not. */
 	private readonly handles = new Map<string, BashJob>();
+	/** The cancel functions of the armed TTL timers, per job. */
+	private readonly ttlTimers = new Map<string, () => void>();
+	/** The jobs this runtime did not start and observes (another session's): their exit is recorded only over a `running` record. */
+	private readonly observed = new Set<string>();
+	private readonly store: RegistryStore;
+	private readonly setTimer: NonNullable<MonitorRuntimeOptions["setTimer"]>;
+	/** When this runtime last shut down (saved in the registry); null until then. */
+	private lastShutdownAt: number | null = null;
+	/** The next `mon-N` number: seeded from the registry file, so ids are not reused across sessions. */
+	private counter = 0;
+	/** False once `shutdown()` ran: a shut-down runtime records and saves nothing (the next session's reconcile does). */
+	private shutDown = false;
+	/** The footer shows running jobs plus the outcomes that happened since this runtime started (spec D10). */
+	private readonly bootAt: number;
 	/** Events already delivered by the watches that ended on a job (the attached watch's are still on its core). */
 	private readonly delivered = new Map<string, number>();
 	private readonly options: MonitorRuntimeOptions;
@@ -83,6 +110,13 @@ export class MonitorRuntime {
 		this.options = options;
 		this.nextId = options.nextId ?? createTaskIdAssigner();
 		this.policy = { defaultMs: options.defaultTimeoutMs };
+		this.store = createRegistryStore(options.logDirectory ?? logDirectory());
+		this.setTimer = options.setTimer ?? ((callback, ms) => {
+			const timer = setTimeout(callback, ms);
+			timer.unref?.();
+			return () => clearTimeout(timer);
+		});
+		this.bootAt = this.now;
 	}
 
 	private get now(): number {
@@ -90,24 +124,31 @@ export class MonitorRuntime {
 	}
 
 	/** `monitor`: start a job (or a ws watch) and its watch. */
-	start(params: MonitorStartParams): OpResult<{ taskId: string; kind: WatchCore["kind"]; source: "command" | "websocket"; timeoutMs: number; persistent: boolean; description: string; untilExit: boolean; stallMs?: number; notifyOn?: string; logs?: LogPaths }> {
+	start(params: MonitorStartParams): OpResult<{ taskId: string; kind: WatchCore["kind"]; source: "command" | "websocket"; timeoutMs: number; persistent: boolean; description: string; untilExit: boolean; stallMs?: number; notifyOn?: string; logs?: LogPaths; ttlMs?: number; expiresAt?: number }> {
 		const hasCmd = params.command !== undefined;
 		const hasWs = params.ws !== undefined;
 		if (hasCmd === hasWs) throw new Error("Provide exactly one of `command` or `ws`.");
 		if (params.ws !== undefined && !/^wss?:\/\//i.test(params.ws)) throw new Error("`ws` must be a ws:// or wss:// URL.");
-		const resolved = resolveWatchPolicy(params, this.policy);
+		this.refresh(); // ids come from the merged registry: a job another session started is never overwritten by a colliding id
+		// The TTL is the job's, fixed at birth (an invalid one throws here, before anything is started); the watch deadline never outlives it (spec R4).
+		const ttlMs = hasCmd ? resolveTtlMs(params.ttl_ms) : undefined;
+		const resolved = resolveWatchPolicy(params, ttlMs === undefined ? this.policy : { ...this.policy, maxMs: ttlMs });
 		// stallMs promises a stalled notice about a job; a ws watch has no job and ignores it — its effective policy drops it, and the text and details follow.
-		const policy = params.command !== undefined ? resolved : { ...resolved, stallMs: 0 };
-		const id = this.nextId();
-		const watch = params.command !== undefined ? this.startBash(id, params.command, params.description, policy) : this.startWs(id, params.ws!, params.description, policy);
+		const policy = hasCmd ? resolved : { ...resolved, stallMs: 0 };
+		const id = this.freshId();
+		const watch = hasCmd ? this.startBash(id, params.command!, params.description, policy, ttlMs!) : this.startWs(id, params.ws!, params.description, policy);
 		const logs = watch.bash?.logs;
-		if (this.jobs.get(id)) this.options.onJobsChanged?.();
+		const job = this.jobs.get(id);
+		if (job) {
+			this.options.onJobsChanged?.();
+			this.armTtl(id, ttlMs!);
+		}
 		return {
-			text: formatStarted({ id, description: params.description, kind: params.command !== undefined ? "command" : "websocket", policy, logs }),
+			text: formatStarted({ id, description: params.description, kind: hasCmd ? "command" : "websocket", policy, logs, ttlMs }),
 			details: {
 				taskId: id,
 				kind: watch.core.kind,
-				source: params.command !== undefined ? "command" : "websocket",
+				source: hasCmd ? "command" : "websocket",
 				timeoutMs: policy.timeoutMs,
 				persistent: policy.persistent,
 				description: params.description,
@@ -115,6 +156,7 @@ export class MonitorRuntime {
 				...(watch.bash ? { stallMs: policy.stallMs } : {}),
 				...(policy.notifyOn ? { notifyOn: policy.notifyOn.source } : {}),
 				...(logs ? { logs } : {}),
+				...(job?.ttlMs !== undefined ? { ttlMs: job.ttlMs, expiresAt: expiresAtMs(job) } : {}),
 			},
 		};
 	}
@@ -126,21 +168,24 @@ export class MonitorRuntime {
 	 */
 	attach(params: MonitorAttachParams): OpResult<{ taskId: string; attached: boolean; blocked: boolean; stalled: boolean; question?: string; policyRestored?: boolean; timeoutMs?: number; persistent?: boolean; untilExit?: boolean; stallMs?: number; notifyOn?: string; state?: JobState; exit?: JobExit | null }> {
 		const { taskId } = params;
+		this.refresh();
 		const job = this.jobs.get(taskId);
-		const handle = this.handles.get(taskId);
-		if (!job || !handle) {
-			return { text: `No job with taskId ${taskId}. monitor_attach works on jobs started with monitor in this session (WebSocket watches have no job); use monitor_list to see them.`, details: { taskId, attached: false, blocked: false, stalled: false } };
+		if (!job) {
+			return { text: `No job with taskId ${taskId}. monitor_attach works on jobs in the registry (WebSocket watches have no job); use monitor_list to see them.`, details: { taskId, attached: false, blocked: false, stalled: false } };
 		}
-		if (job.state !== "running") {
+		if (job.state !== "running" || !groupAlive(job.pgid)) {
+			if (job.state === "running") this.recordGone(job); // the record said running, the process is not: it ended while nobody watched
 			const tails = { stdout: lastLines(readLastLines(job.logs.stdout)), stderr: lastLines(readLastLines(job.logs.stderr)) };
 			return { text: formatJobEnded(job, tails, this.now), details: { taskId, attached: false, blocked: false, stalled: false, state: job.state, exit: job.exit ?? null } };
 		}
+		const handle = this.handles.get(taskId) ?? this.observe(job);
+		if (this.observed.has(taskId)) this.replayBlockedFlag(job); // a job of another session: its flag is read from its logs (the record's may be stale)
 		if (this.watches.get(taskId)) {
 			return { text: `${taskId} (${job.description}) already has an active watch — one watch per job. Its notices keep arriving; monitor_stop it first if you want a watch with another policy.`, details: { taskId, attached: false, blocked: job.blocked.blocked, stalled: this.isStalled(job) } };
 		}
 		const restore = !hasPolicyParams(params);
 		const policy = restore ? job.policy : resolveWatchPolicy(params, this.policy); // an invalid notifyOn throws here, before the watch exists
-		this.jobs.setPolicy(taskId, policy);
+		this.jobs.setPolicy(taskId, policy, this.now);
 		const watch = watchBashJob({
 			job: handle,
 			id: taskId,
@@ -154,7 +199,8 @@ export class MonitorRuntime {
 			onEnded: (core) => this.onEnded(core),
 		});
 		this.watches.add({ core: watch.core, bash: watch });
-		this.jobs.watchAttached(taskId);
+		this.jobs.watchAttached(taskId, this.now);
+		this.persist();
 		const blocked = job.blocked.blocked ? job.blocked.question : undefined;
 		return {
 			text: formatAttachResult({ id: taskId, description: job.description, policy, runningMs: this.now - job.startedAt, blocked }),
@@ -165,6 +211,7 @@ export class MonitorRuntime {
 	/** `monitor_stop`: kill the job's group and end its watch silently; `"all"` = everything running. */
 	stop(params: MonitorStopParams): OpResult<{ stopped: string[] }> {
 		const { taskId } = params;
+		this.refresh();
 		if (taskId === "all") {
 			const running = this.jobs.running();
 			const wsWatches = this.watches.list().filter((w) => !w.bash);
@@ -181,7 +228,11 @@ export class MonitorRuntime {
 			if (job.state !== "running") {
 				return { text: `${taskId} (${job.description}) already ended (${formatJobState(job, this.now)}); nothing to stop.`, details: { stopped: [] } };
 			}
-			this.stopJob(job);
+			if (!groupAlive(job.pgid)) {
+				this.recordGone(job);
+				return { text: `${taskId} (${job.description}) already ended (${formatJobState(job, this.now)}); nothing to stop.`, details: { stopped: [] } };
+			}
+			this.stopJob(job, "stopped");
 			return { text: formatStopped({ id: taskId, description: job.description, kind: "job" }), details: { stopped: [taskId] } };
 		}
 		const watch = this.watches.get(taskId);
@@ -194,6 +245,7 @@ export class MonitorRuntime {
 
 	/** `monitor_list` and `/monitors`: jobs running first with their watch status, then the ws watches. */
 	list(): OpResult<ReturnType<typeof monitorListDetails>> {
+		this.refresh();
 		const { jobs, ws } = this.overview();
 		const now = this.now;
 		return { text: formatMonitorList(jobs, ws, now, this.isStalled), details: monitorListDetails(jobs, ws, now, this.isStalled) };
@@ -201,6 +253,7 @@ export class MonitorRuntime {
 
 	/** One line per entry, in list order (what `/monitors` shows): jobs with their events and log paths, then the ws watches. */
 	lines(): string[] {
+		this.refresh();
 		const { jobs, ws } = this.overview();
 		const now = this.now;
 		return [...jobs.map((job) => formatJobMonitorsLine(job, this.eventsDelivered(job.id), now, this.isStalled(job))), ...ws.map((w) => formatWsLine(w, now))];
@@ -208,11 +261,12 @@ export class MonitorRuntime {
 
 	/** `/monitors <id>`: the job's last log lines; an unknown id and a ws watch are answers, not throws. */
 	detail(taskId: string): OpResult<{ taskId: string; found: boolean }> {
+		this.refresh();
 		const job = this.jobs.get(taskId);
 		if (!job) {
 			const watch = this.watches.get(taskId);
 			if (watch && !watch.bash) return { text: `${taskId} (${watch.core.description}) is a WebSocket watch: it has no job and no log.`, details: { taskId, found: false } };
-			return { text: `No job with taskId ${taskId}. /monitors lists the jobs of this session.`, details: { taskId, found: false } };
+			return { text: `No job with taskId ${taskId}. /monitors lists the jobs of the registry.`, details: { taskId, found: false } };
 		}
 		const tails = { stdout: tailLines(readLastLines(job.logs.stdout)), stderr: tailLines(readLastLines(job.logs.stderr)) };
 		return { text: formatJobTail(job, tails, this.now), details: { taskId, found: true } };
@@ -226,7 +280,7 @@ export class MonitorRuntime {
 
 	/** What the footer shows (`./footer.ts`): the jobs of this runtime with the job-level blocked flag and the watch-level stalled one. */
 	footerJobs(): FooterJob[] {
-		return this.jobs.list().map((job) => ({ id: job.id, description: job.description, startedAt: job.startedAt, endedAt: job.endedAt, state: job.state, exit: job.exit, blocked: job.blocked.blocked, stalled: this.isStalled(job) }));
+		return this.jobs.list().filter((job) => job.state === "running" || (job.endedAt ?? 0) >= this.bootAt).map((job) => ({ id: job.id, description: job.description, startedAt: job.startedAt, endedAt: job.endedAt, state: job.state, exit: job.exit, blocked: job.blocked.blocked, stalled: this.isStalled(job) }));
 	}
 
 	/**
@@ -236,23 +290,80 @@ export class MonitorRuntime {
 	 */
 	private readonly isStalled = (job: JobRecord): boolean => job.state === "running" && (this.watches.get(job.id)?.bash?.stalled ?? false);
 
-	/** Session shutdown: every watch ends without a notice and every running job is killed. */
+	/**
+	 * Session shutdown (exit, `/reload`, `/new`, `/resume`): every watch ends
+	 * `detached`, without a notice, and **no job is killed** — a job lives in
+	 * its own session and process group and outlives pi; the next
+	 * `session_start` reconciles it (spec R3). The TTL timers go with the
+	 * runtime: a job past its TTL is killed at that reconcile. The shutdown
+	 * time is recorded in the registry.
+	 */
 	shutdown(): void {
+		if (this.shutDown) return;
+		this.shutDown = true;
 		for (const watch of this.watches.list()) {
-			if (watch.bash) watch.bash.dispose();
+			if (watch.bash) watch.bash.end("detached");
 			else this.endWs(watch, "detached");
 		}
-		// Every handle on purpose, exited leaders included: their group still holds the orphan of a `cmd &`, which must not outlive the session.
-		for (const handle of this.handles.values()) handle.kill();
+		for (const cancel of this.ttlTimers.values()) cancel();
+		this.ttlTimers.clear();
+		for (const handle of this.handles.values()) handle.release(); // stop reading and listening: the processes go on, this runtime does not
 		this.handles.clear();
 		this.watches.clear();
+		this.lastShutdownAt = this.now;
+		this.writeRegistry();
+	}
+
+	/**
+	 * `session_start` (startup, reload, new, resume, fork): reload the
+	 * registry file and merge it (jobs of other sessions and of earlier
+	 * runtimes), end every loaded watch as `detached` (a watch cannot survive
+	 * its runtime), check every running job — dead → `exited(unknown)`, its
+	 * logs kept; blocked marker replayed from its last lines; past its TTL →
+	 * killed and `killed(ttl)` — prune the terminal jobs older than 24 h
+	 * (with their logs), save, and return the informational `detached-jobs`
+	 * notice: the jobs still running and the ones that ended since the last
+	 * shutdown, or undefined when there is nothing to list. Nothing is
+	 * watched again (spec D2): the notice carries the `monitor_attach` hint.
+	 */
+	reconcile(): OpResult<{ reason: "detached-jobs"; running: DetachedJob[]; ended: DetachedJob[] }> | undefined {
+		const now = this.now;
+		const disk = this.store.load(); // corrupt → undefined (kept aside): an empty registry, no crash
+		const merged = merge(disk ?? emptyRegistry(), this.file());
+		this.lastShutdownAt = merged.lastShutdownAt;
+		this.counter = Math.max(this.counter, merged.nextId - 1);
+		// A loaded `attached` watch belongs to a runtime that is gone: it reads `detached` from here on. The stamp is
+		// left alone on purpose — a live session watching that job keeps its own view (a tie in the merge favours memory).
+		this.jobs.replaceAll(merged.jobs.map((job) => ({ ...job, watch: detachedWatch(job.watch) })));
+		for (const job of this.jobs.list()) {
+			if (job.state !== "running") continue;
+			if (!groupAlive(job.pgid)) {
+				this.recordGone(job); // its exit code is unknowable: it ended while no runtime watched it
+				continue;
+			}
+			this.replayBlockedFlag(job);
+			if (isPastTtl(job, now)) this.killJob(job, "ttl", now);
+		}
+		for (const job of prunable(this.jobs.list(), now)) {
+			this.store.removeLogs(job);
+			this.jobs.remove(job.id);
+		}
+		this.store.save(this.file()); // the merged truth, pruned: merging again would bring the pruned records back from disk
+		this.options.onJobsChanged?.();
+		const all = this.jobs.list();
+		const running = all.filter((job) => job.state === "running");
+		const ended = all.filter((job) => job.state !== "running" && (job.endedAt ?? 0) >= (this.lastShutdownAt ?? 0));
+		const text = formatDetachedJobs(running, ended, now);
+		if (text === undefined) return undefined;
+		const view = (job: JobRecord) => ({ taskId: job.id, description: job.description, state: job.state, pid: job.pid, pgid: job.pgid, exit: job.exit ?? null, ...(job.killReason ? { killReason: job.killReason } : {}), ttlMs: job.ttlMs, expiresAt: expiresAtMs(job), startedAt: job.startedAt, endedAt: job.endedAt ?? null, logs: job.logs });
+		return { text, details: { reason: "detached-jobs", running: running.map(view), ended: ended.map(view) } };
 	}
 
 	private overview(): { jobs: JobRecord[]; ws: WatchCore[] } {
 		return { jobs: this.jobs.list(), ws: this.watches.list().filter((w) => !w.bash).map((w) => w.core) };
 	}
 
-	private startBash(id: string, command: string, description: string, policy: WatchPolicy): Watch {
+	private startBash(id: string, command: string, description: string, policy: WatchPolicy, ttlMs: number): Watch {
 		const watch = createBashWatch({
 			id,
 			description,
@@ -267,7 +378,7 @@ export class MonitorRuntime {
 			escalateMs: this.options.escalateMs,
 			deliver: this.options.deliver,
 			onEnded: (core) => this.onEnded(core),
-			onExit: (exit) => this.jobs.recordExit(id, exit, this.now),
+			onExit: (exit) => this.recordExit(id, exit),
 		});
 		if (watch.pgid > 0) {
 			// A job that could not be spawned has no record: nothing runs, nothing to attach to.
@@ -286,9 +397,12 @@ export class MonitorRuntime {
 				endedAt: undefined,
 				logs: watch.logs,
 				policy,
+				ttlMs,
+				updatedAt: this.now,
 				blocked: notBlocked(),
 				watch: { status: "attached" },
 			});
+			this.persist();
 			// The blocked flag is the job's: every line of the job reaches it, watch or not.
 			handle.onLine((line, stream) => this.onJobLine(handle, id, line, stream));
 		}
@@ -321,8 +435,9 @@ export class MonitorRuntime {
 	private onEnded(core: WatchCore): void {
 		this.watches.remove(core.id);
 		if (core.kind === "bash") {
-			this.jobs.watchEnded(core.id, watchEndReason(core.endReason ?? "ended"));
+			this.jobs.watchEnded(core.id, watchEndReason(core.endReason ?? "ended"), this.now);
 			this.delivered.set(core.id, (this.delivered.get(core.id) ?? 0) + core.events.eventCount);
+			if (!this.shutDown) this.persist();
 		}
 	}
 
@@ -341,9 +456,26 @@ export class MonitorRuntime {
 		if (!handle.running) return;
 		const job = this.jobs.get(id);
 		if (!job || job.state !== "running") return;
+		const before = job.blocked.blocked ? job.blocked.question : undefined;
 		const question = feedLine(job.blocked, line);
-		if (question === undefined) return;
+		if (question === undefined) {
+			if (before !== undefined) this.blockedChanged(id); // lowered: a transition of the job's flag, persisted like a raise
+			return;
+		}
+		this.blockedChanged(id);
 		this.watches.get(id)?.core.blocked(question, stream === "stderr" ? `${STDERR_TAG} ${line}` : line);
+	}
+
+	/** The blocked flag as the job's last lines tell it (spec R3): a marker with no later line leaves it up. Used at session start and when attaching to a job this runtime did not start. */
+	private replayBlockedFlag(job: JobRecord): void {
+		if (job.state !== "running") return;
+		job.blocked = replayBlocked({ stdout: replayLines(readLastLines(job.logs.stdout)), stderr: replayLines(readLastLines(job.logs.stderr)) });
+	}
+
+	/** The blocked flag is a fact of the job: every transition (raise, re-raise with a new question, lower) is saved at once with its stamp, so another session never shows a stale ⛔. */
+	private blockedChanged(id: string): void {
+		this.jobs.touch(id, this.now);
+		this.persist();
 	}
 
 	/**
@@ -359,10 +491,111 @@ export class MonitorRuntime {
 	}
 
 	/** monitor_stop on a job: its watch ends silently, then the group is signalled and the job marked killed. */
-	private stopJob(job: JobRecord): void {
+	private stopJob(job: JobRecord, reason: JobKillReason = "stopped"): void {
 		this.watches.get(job.id)?.bash?.end("stopped");
-		this.handles.get(job.id)?.kill();
-		this.jobs.recordKilled(job.id, this.now);
+		this.killJob(job, reason, this.now);
+	}
+
+	/**
+	 * Signals the job's group (through the existing escalation path — also
+	 * for a job this runtime did not start) and records it `killed(reason)`.
+	 * A stop is silent (the watch ends `stopped`); the TTL ends the watch
+	 * with one final notice saying why (`killed(ttl)`) — the job was killed
+	 * while the agent may be waiting on it, so it must hear it.
+	 */
+	private killJob(job: JobRecord, reason: JobKillReason, now: number): void {
+		this.ttlTimers.get(job.id)?.();
+		this.ttlTimers.delete(job.id);
+		(this.handles.get(job.id) ?? this.observe(job)).kill();
+		this.jobs.recordKilled(job.id, now, reason);
+		const watch = this.watches.get(job.id)?.bash;
+		if (watch) {
+			if (reason === "ttl") watch.exitKilled("killed(ttl)");
+			else watch.end("stopped");
+		}
+		this.persist();
+	}
+
+	/** The record says running but the process is gone: it ended while no runtime watched it — recorded `exited` with an unknown exit, logs kept. */
+	private recordGone(job: JobRecord): void {
+		this.ttlTimers.get(job.id)?.();
+		this.ttlTimers.delete(job.id);
+		this.jobs.recordExit(job.id, UNKNOWN_EXIT, this.now);
+		this.persist();
+	}
+
+	private recordExit(id: string, exit: JobExit): void {
+		if (this.shutDown) return; // a dead runtime writes nothing: the next session's reconcile records it
+		this.refresh(); // the record may already be terminal on disk (another session stopped it, a reconcile found it gone): never overwritten from here
+		if (this.jobs.get(id)?.state !== "running") {
+			this.jobs.recordExit(id, exit, this.now); // already terminal: `JobRegistry.recordExit` keeps the state, only `exit` may land
+			return;
+		}
+		this.ttlTimers.get(id)?.();
+		this.ttlTimers.delete(id);
+		this.jobs.recordExit(id, exit, this.now);
+		this.persist();
+	}
+
+	/** A job this runtime did not start, observed from here on: its logs from their end, its liveness polled, its exit recorded. */
+	private observe(job: JobRecord): BashJob {
+		const existing = this.handles.get(job.id);
+		if (existing) return existing;
+		const handle = observeJob({ id: job.id, pid: job.pid, pgid: job.pgid, logs: job.logs, pollMs: this.options.pollMs, escalateMs: this.options.escalateMs });
+		this.observed.add(job.id);
+		handle.onExit((exit) => this.recordExit(job.id, exit));
+		handle.onLine((line, stream) => this.onJobLine(handle, job.id, line, stream));
+		this.handles.set(job.id, handle);
+		return handle;
+	}
+
+	/** The job's TTL timer: at `startedAt + ttlMs` the job is killed through the group-kill path and recorded `killed(ttl)` (spec R3). */
+	private armTtl(id: string, ttlMs: number): void {
+		const startedAt = this.jobs.get(id)?.startedAt ?? this.now;
+		const cancel = this.setTimer(() => {
+			this.ttlTimers.delete(id);
+			const job = this.jobs.get(id);
+			if (!job || this.shutDown || job.state !== "running") return;
+			this.killJob(job, "ttl", this.now);
+		}, Math.max(0, startedAt + ttlMs - this.now));
+		this.ttlTimers.set(id, cancel);
+	}
+
+	/** A free `mon-N`: above every id the registry knows (other sessions' included) and above this runtime's own counter. */
+	private freshId(): string {
+		for (;;) {
+			const id = this.nextId();
+			const n = Number(/^mon-(\d+)$/.exec(id)?.[1]);
+			if (Number.isFinite(n)) this.counter = Math.max(this.counter, n);
+			if (!this.jobs.has(id)) return id;
+		}
+	}
+
+	/** The in-memory registry as the file sees it. */
+	private file(): RegistryFile {
+		return { version: 1, lastShutdownAt: this.lastShutdownAt, nextId: this.counter + 1, jobs: this.jobs.list() };
+	}
+
+	/** Saves the registry (a live runtime only), merged record by record with what is on disk: another session's jobs and newer records survive this save. */
+	private persist(): void {
+		if (this.shutDown) return;
+		this.writeRegistry();
+	}
+
+	private writeRegistry(): void {
+		const disk = this.store.load();
+		const merged = merge(disk ?? emptyRegistry(), this.file());
+		this.store.save(merged);
+	}
+
+	/** Reloads the registry file and merges it into memory (a record from the disk wins when it is newer): the tools see other sessions' jobs. */
+	private refresh(): void {
+		const disk = this.store.load();
+		if (!disk) return;
+		const merged = merge(disk, this.file());
+		this.lastShutdownAt = merged.lastShutdownAt;
+		this.counter = Math.max(this.counter, merged.nextId - 1);
+		this.jobs.replaceAll(merged.jobs);
 	}
 
 	private endWs(watch: Watch, reason = "stopped"): void {
@@ -374,6 +607,26 @@ export class MonitorRuntime {
 /** Whether any policy parameter was given (then the whole policy comes from the call; none → the job's last policy is restored). */
 function hasPolicyParams(params: WatchPolicyParams): boolean {
 	return params.timeout_ms !== undefined || params.persistent !== undefined || params.notifyOn !== undefined || params.untilExit !== undefined || params.stallMs !== undefined;
+}
+
+function expiresAtMs(job: JobRecord): number {
+	return job.startedAt + (job.ttlMs ?? DEFAULT_TTL_MS);
+}
+
+/** What the `detached-jobs` details say per job. */
+export interface DetachedJob {
+	taskId: string;
+	description: string;
+	state: JobState;
+	pid: number;
+	pgid: number;
+	exit: JobExit | null;
+	killReason?: JobKillReason;
+	ttlMs?: number;
+	expiresAt: number;
+	startedAt: number;
+	endedAt: number | null;
+	logs: LogPaths;
 }
 
 function closeSocket(ws: WebSocket | undefined): void {

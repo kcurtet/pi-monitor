@@ -9,7 +9,15 @@
  * A job is a process; a watch is a subscription to its output. The watch's
  * deadline (`timeout_ms`) ends the watch only — the job keeps running and
  * writing to its logs, and `monitor_attach` watches it again. Only
- * `monitor_stop` kills a job (its whole process group), silently.
+ * `monitor_stop` and the job's TTL (`ttl_ms`, default 24 h) kill a job (its
+ * whole process group).
+ *
+ * Jobs are durable: every record lives in `jobs.json` beside the logs, the
+ * session's shutdown only detaches the watches (the processes outlive pi),
+ * and every `session_start` reconciles the registry — dead jobs recorded,
+ * expired TTLs killed, old records pruned — then appends one informational
+ * `detached-jobs` message to the session without starting a turn (idle: at
+ * once, before the next prompt; busy: at the end of the running turn).
  *
  * While there is something to show, one status line in pi's footer (key
  * `pi-monitor`) summarises the jobs — running count, per-job state, blocked
@@ -64,7 +72,8 @@ function toResult(result: OpResult) {
 
 const MINUTES = DEFAULT_TIMEOUT_MS / 60000;
 const HOURS = MAX_TIMEOUT_MS / 3_600_000;
-const DEADLINE_TEXT = `The deadline ends the watch only — the job keeps running and you are told how to re-attach (monitor_attach). Default ${MINUTES} minutes, max ${HOURS} h. Ignored when persistent is true.`;
+const DEADLINE_TEXT = `The deadline ends the watch only — the job keeps running and you are told how to re-attach (monitor_attach). Default ${MINUTES} minutes, max ${HOURS} h and never beyond the job's TTL. Ignored when persistent is true.`;
+const TTL_TEXT = "The job's time to live from its start: at expiry the job is killed (its whole process group) and recorded killed(ttl). Default 24 h, range 1 min – 7 days. timeout_ms never outlives it; persistent means no watch deadline, not an immortal job.";
 const NOTIFY_ON_TEXT = "JavaScript regular expression (case-sensitive); only output lines matching it become events — everything still goes to the log files. For chatty output.";
 const UNTIL_EXIT_TEXT = "No events notices at all: only the exit notice (plus deadline, blocked and stalled). For chatty jobs when you only need to know how they end.";
 const STALL_MS_TEXT = "Opt-in stall detection: one stalled notice if the job prints nothing for this many ms (the job is never killed for it; the footer shows ⚠ until it prints again). Leave it off for jobs that are legitimately silent (until-loops with sleep).";
@@ -84,7 +93,8 @@ const MonitorParams = Type.Object(
 		),
 		description: Type.String({ description: "Short human-readable description of what is being monitored (shown in notifications and monitor_list)." }),
 		timeout_ms: Type.Optional(Type.Number({ minimum: 1000, description: `Watch deadline in ms. ${DEADLINE_TEXT}` })),
-		persistent: Type.Optional(Type.Boolean({ description: "No watch deadline (the watch runs until the job exits, monitor_stop or session end)." })),
+		persistent: Type.Optional(Type.Boolean({ description: "No watch deadline (the watch runs until the job exits, monitor_stop or the job's TTL)." })),
+		ttl_ms: Type.Optional(Type.Number({ minimum: 60_000, maximum: 604_800_000, description: TTL_TEXT })),
 		...QUIET_PARAMS,
 	},
 	{ $id: "MonitorParams" },
@@ -144,7 +154,7 @@ export default function monitorExtension(api: ExtensionAPI) {
 	pi.registerTool({
 		name: "monitor_list",
 		label: "List Monitors",
-		description: "List the jobs of this session — running first, each with its watch status (attached, or ended and why) and the exit of the ended ones — plus the WebSocket watches.",
+		description: "List the jobs of the registry — from every pi session sharing it, running first, each with its watch status (attached, or ended and why) and the exit of the ended ones — plus this session's WebSocket watches.",
 		parameters: Type.Object({}, { $id: "MonitorListParams" }),
 		annotations: { readOnlyHint: true },
 		execute: async () => toResult(runtime.list()),
@@ -165,6 +175,22 @@ export default function monitorExtension(api: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		footer?.stop();
 		footer = undefined;
+		// Durable jobs (spec R3): reconcile the registry file, then — only when there is something to list — one
+		// informational message about the jobs still running and the ones that ended since the last shutdown.
+		// `triggerTurn: false`: while the session is idle pi appends the message at once, without starting a turn
+		// (extensions.md, "pi.sendMessage": "Without it, an idle session stores the message without starting a
+		// turn"; agent-session.js sendCustomMessage → _appendCustomMessage); should the session be busy, it is
+		// appended after the current turn ends, not steered into it ("`triggerTurn: false` while streaming - The
+		// message is not steered or queued as a follow-up; it is appended after the current turn ends"). It sits
+		// in the context *before* the user's next prompt, which stays the last thing said (pi 1.12.0 has no
+		// "silent" delivery mode; `nextTurn` would inject the message after the prompt, and the model then read
+		// it as the turn's only content — seen in the ticket #8 smoke). Reconcile runs in print / JSON mode too:
+		// the registry must be true whatever the mode, on every `session_start` reason (startup, reload, new,
+		// resume, fork — pi only reloads an idle session, so no reason is special-cased here).
+		const detached = runtime.reconcile();
+		if (detached !== undefined) {
+			pi.sendMessage({ customType: "monitor-detached", content: detached.text, display: true, details: { reason: detached.details.reason, running: detached.details.running, ended: detached.details.ended } }, { triggerTurn: false });
+		}
 		if (!ctx.hasUI) return; // print / JSON mode: no footer (setStatus would be a no-op, the timer useless)
 		// The status API takes a plain string: each segment of the line carries its own tone through the theme
 		// (error = blocked, warning = stalled, dim otherwise). `ctx.ui.theme` is a getter, so a theme change applies.

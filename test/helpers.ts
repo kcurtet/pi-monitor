@@ -24,8 +24,17 @@ import type { Notice } from "../src/watch-core.ts";
  */
 const pgids: number[] = [];
 const dirs: string[] = [];
-/** Kills every process group the tests created (SIGKILL, by pgid only — never by name) and removes their log directories. Each test file registers it with `after(teardown)`. */
+/** Every runtime the harnesses built: a teardown shuts them down first, so no late `close` of a killed job writes `jobs.json` back into a directory that was just removed. */
+const runtimes: MonitorRuntime[] = [];
+/** Kills every process group the tests created (SIGKILL, by pgid only — never by name), shuts every runtime down (inert from then on) and removes their log directories. Each test file registers it with `after(teardown)`. */
 export function teardown(): void {
+	for (const rt of runtimes) {
+		try {
+			rt.shutdown();
+		} catch {
+			// a teardown never throws
+		}
+	}
 	for (const pgid of pgids) {
 		if (pgid <= 0) continue;
 		try {
@@ -35,6 +44,12 @@ export function teardown(): void {
 		}
 	}
 	for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+}
+
+/** Registers a runtime built outside `harness()` for the teardown (its `shutdown()` before the directories go). */
+export function track(rt: MonitorRuntime): MonitorRuntime {
+	runtimes.push(rt);
+	return rt;
 }
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -72,13 +87,13 @@ export function harness(overrides: Partial<MonitorRuntimeOptions> = {}): Harness
 	const dir = mkdtempSync(join(tmpdir(), "pi-monitor-rt-"));
 	dirs.push(dir);
 	const notices: Recorded[] = [];
-	const rt = new MonitorRuntime({
+	const rt = track(new MonitorRuntime({
 		deliver: (notice) => notices.push({ ...notice, at: Date.now(), text: renderNotice(notice.watch, notice.lines, notice.isFinal, notice.reason, { question: notice.question, silentMs: notice.silentMs }) }),
 		logDirectory: dir,
 		pollMs: 25,
 		flushMs: 80,
 		...overrides,
-	});
+	}));
 	return {
 		rt,
 		notices,

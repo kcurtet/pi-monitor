@@ -222,14 +222,16 @@ test("events are batched: lines within the flush interval share one notice; caps
 	assert.deepEqual(final.lines, ["tail"]);
 });
 
-test("dispose (session shutdown): kills the group, no notice, watch forgotten", { timeout: 20_000 }, async () => {
+test("session shutdown: end(detached) ends the watch with no notice and forgets it — the job's group keeps running (ticket #8: shutdown kills nothing; the runtime then releases the job)", { timeout: 20_000 }, async () => {
 	const h = start("sleep 600");
 	await sleep(150);
-	h.watch.dispose(); // what session_shutdown does for a bash watch
+	h.watch.end("detached"); // what session_shutdown does for a bash watch (the runtime's shutdown(), then job.release())
 	h.registry.clear();
-	await gone(h);
-	await waitFor(() => (h.exits.length ? h.exits : undefined), "the exit to be observed");
 	assert.equal(h.notices.length, 0);
+	assert.equal(h.watch.core.endReason, "detached");
+	await sleep(300);
+	assert.equal(groupAlive(h.watch.pgid), true, "the job outlives the watch");
+	process.kill(-h.watch.pgid, "SIGKILL"); // this test ends it (by pgid)
 });
 
 test("spawn failure (log directory cannot be created) → [spawn error] event and an error notice, nothing left running", { timeout: 20_000 }, async () => {
