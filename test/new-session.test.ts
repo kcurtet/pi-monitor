@@ -170,17 +170,25 @@ const gone = (pgid: number) => waitFor(() => (groupAlive(pgid) ? undefined : tru
  */
 async function newSession(monitorExtension: Awaited<ReturnType<typeof loadGlue>>): Promise<{ a: FakeSession; b: FakeSession; first: string }> {
 	const a = fakeSession();
-	monitorExtension(a.api);
-	await a.start({ type: "session_start", reason: "startup" });
-	const first = (await a.call("monitor", { command: "sleep 1", description: "before new", persistent: true })).details.taskId as string;
-	assert.equal(jobOnDisk(first)?.state, "running", "session A is live: its job reaches the registry");
-	await a.shutdown({ type: "session_shutdown", reason: "new" });
-	assert.deepEqual(jobOnDisk(first)?.watch, { status: "ended", reason: "detached" }, "the shutdown detached the watch and killed nothing");
+	let b: FakeSession | undefined;
+	try {
+		monitorExtension(a.api);
+		await a.start({ type: "session_start", reason: "startup" });
+		const first = (await a.call("monitor", { command: "sleep 1", description: "before new", persistent: true })).details.taskId as string;
+		assert.equal(jobOnDisk(first)?.state, "running", "session A is live: its job reaches the registry");
+		await a.shutdown({ type: "session_shutdown", reason: "new" });
+		assert.deepEqual(jobOnDisk(first)?.watch, { status: "ended", reason: "detached" }, "the shutdown detached the watch and killed nothing");
 
-	const b = fakeSession();
-	monitorExtension(b.api); // what pi does on /new: the same module, a new ExtensionAPI
-	await b.start({ type: "session_start", reason: "new" });
-	return { a, b, first };
+		b = fakeSession();
+		monitorExtension(b.api); // what pi does on /new: the same module, a new ExtensionAPI
+		await b.start({ type: "session_start", reason: "new" });
+		return { a, b, first };
+	} catch (error) {
+		// A failed setup cleans up after itself: the tests' shutdown of their sessions starts only once the sessions exist.
+		await a.shutdown();
+		await b?.shutdown();
+		throw error;
+	}
 }
 
 test("after /new the new session's runtime is live: a job started there reaches jobs.json (running, then exited with code 0), and its footer line and notices go to that session", { timeout: 20_000 }, async () => {
