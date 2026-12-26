@@ -740,7 +740,7 @@ function hasPolicyParams(params: WatchPolicyParams): boolean {
 	return params.timeout_ms !== undefined || params.persistent !== undefined || params.notifyOn !== undefined || params.untilExit !== undefined || params.stallMs !== undefined;
 }
 
-/** A record's pgid that may be probed (`kill(-pgid, 0)`): a positive integer within the range a pid can have. Anything else — 0 (never spawned), absent, fractional, out of range — is not a process group, and is left alone rather than found dead. */
+/** A record's pgid that may be probed (`kill(-pgid, 0)`): a positive integer up to `0x7fff_ffff` — Node's `process.kill` accepts an int32 and throws beyond it (its bound, not a pid_t maximum: no pid gets near it), and `groupAlive` would read that throw as dead. Anything else — 0 (never spawned), absent, fractional, out of range — is left alone rather than found dead. */
 function probeablePgid(pgid: number): boolean {
 	return Number.isInteger(pgid) && pgid > 0 && pgid <= 0x7fff_ffff;
 }

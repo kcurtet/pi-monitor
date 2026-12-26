@@ -143,7 +143,13 @@ test("`/monitors <id>` and the `/monitors` lines find it too", { timeout: 20_000
 	assert.match(b.rt.lines()[0], /^- mon-1 \[bash\] short — exit unknown after \d+s, watch ended\(detached\) · 0 events · /);
 });
 
-test("a job with a live handle keeps its handle's truth and costs nothing; each running job without one costs exactly one kill(pgid, 0) per monitor_list, per /monitors call, per detail and per footer tick", { timeout: 20_000 }, async (t) => {
+/**
+ * Two jobs A started and shut down on (running, no handle anywhere) that B
+ * reconciled, plus two of B's own: one that already exited (`echo hi`, its
+ * exit code recorded by its handle) and one still running (`sleep 30`, a
+ * handle in B). What the per-surface cost is counted over.
+ */
+async function twoDetachedAndTwoOwn(): Promise<{ b: Harness; pgids: number[] }> {
 	const a = harness();
 	a.start("sleep 30", { description: "one", persistent: true }); // mon-1
 	a.start("sleep 30", { description: "two", persistent: true }); // mon-2
@@ -151,35 +157,57 @@ test("a job with a live handle keeps its handle's truth and costs nothing; each 
 	a.rt.shutdown();
 	const b = second(a);
 	b.rt.reconcile();
-	b.start("echo hi", { description: "own", persistent: true }); // mon-3: B's own, a handle in B
+	b.start("echo hi", { description: "own", persistent: true }); // mon-3: B's own, exited — its handle's code
+	b.start("sleep 30", { description: "mine", persistent: true }); // mon-4: B's own, running — a handle in B
 	await waitFor(() => (b.rt.jobs.get("mon-3")!.state === "exited" ? true : undefined), "B's own job to exit");
-	assert.match(b.rt.list().text, /^- mon-3 \[bash\] own — exit 0 after \d+s, watch ended\(exit\)$/m, "the exit code is the handle's, not `unknown`");
+	return { b, pgids };
+}
 
+test("a job with a live handle keeps its handle's truth: B's own job reads `exit 0` (the handle's code, never `unknown`) and a running job with a handle is never probed — only the two handle-less running ones cost a kill(-pgid, 0)", { timeout: 20_000 }, async (t) => {
+	const { b, pgids } = await twoDetachedAndTwoOwn();
+	assert.match(b.rt.list().text, /^- mon-3 \[bash\] own — exit 0 after \d+s, watch ended\(exit\)$/m, "the exit code is the handle's, not `unknown`");
+	const kills = recordKills(t);
+	b.rt.list();
+	assert.deepEqual(kills, [[pgids[0], 0], [pgids[1], 0]], "one probe per handle-less running job, none for mon-4 (running, with a handle)");
+	assert.deepEqual(b.rt.footerJobs().jobs.map((job) => [job.id, job.state]), [["mon-1", "running"], ["mon-2", "running"], ["mon-4", "running"], ["mon-3", "exited"]], "running first, in start order");
+});
+
+test("each running job without a handle costs exactly one kill(-pgid, 0) per monitor_list, per /monitors call, per detail and per footer tick — nothing more", { timeout: 20_000 }, async (t) => {
+	const { b, pgids } = await twoDetachedAndTwoOwn();
 	const kills = recordKills(t);
 	for (const call of [() => b.rt.list(), () => b.rt.lines(), () => b.rt.detail("mon-1"), () => b.rt.detail("mon-3"), () => b.rt.footerJobs()]) {
 		const before = kills.length;
 		call();
 		assert.deepEqual(kills.slice(before), [[pgids[0], 0], [pgids[1], 0]], `exactly one signal-0 probe per handle-less running job — got ${JSON.stringify(kills.slice(before))}`);
 	}
-	assert.deepEqual(b.rt.footerJobs().jobs.map((job) => [job.id, job.state]), [["mon-1", "running"], ["mon-2", "running"], ["mon-3", "exited"]]);
 });
 
-test("the footer tick reads memory only: a job another session started since is not in it (the next monitor_list reloads it), and a jobs.json that is not a registry is neither moved aside nor rewritten by a tick", { timeout: 20_000 }, async (t) => {
+test("the footer tick does not reload jobs.json: a job another session started since is in neither half of the footer until this session's next monitor_list", { timeout: 20_000 }, async () => {
+	const a = harness();
+	a.start("sleep 30", { description: "one", persistent: true }); // mon-1
+	a.rt.shutdown();
+	const b = second(a);
+	b.rt.reconcile();
+	second(a).start("sleep 30", { description: "third", persistent: true }); // mon-2: on disk, not in B's memory
+	let source = b.rt.footerJobs();
+	assert.deepEqual(source.jobs.map((job) => job.id), ["mon-1"]);
+	assert.equal(source.elsewhere, 0, "a tick does not reload jobs.json: mon-2 is in neither half");
+	assert.match(b.rt.list().text, /^- mon-2 \[bash\] third — running \d+s/m, "the next monitor_list reloads it");
+	source = b.rt.footerJobs();
+	assert.deepEqual(source.jobs.map((job) => job.id), ["mon-1", "mon-2"], "and from then on the tick shows it");
+});
+
+test("a jobs.json that is not a registry is neither moved aside nor rewritten by a tick (a read would make it `.corrupt`); the tick still probes the one job it holds nothing for", { timeout: 20_000 }, async (t) => {
 	const a = harness();
 	a.start("sleep 30", { description: "one", persistent: true }); // mon-1
 	const pgid = -a.rt.jobs.get("mon-1")!.pgid;
 	a.rt.shutdown();
 	const b = second(a);
 	b.rt.reconcile();
-	second(a).start("sleep 30", { description: "third", persistent: true }); // mon-2: on disk, never in B's memory until B reloads
-	let source = b.rt.footerJobs();
-	assert.deepEqual(source.jobs.map((job) => job.id), ["mon-1"]);
-	assert.equal(source.elsewhere, 0, "a tick does not reload jobs.json: mon-2 is not counted");
-
 	const file = join(b.dir, REGISTRY_FILE_NAME);
 	writeFileSync(file, "{ not a registry");
 	const kills = recordKills(t);
-	source = b.rt.footerJobs();
+	const source = b.rt.footerJobs();
 	assert.deepEqual(kills, [[pgid, 0]], "one probe for the one job it holds nothing for");
 	assert.equal(readFileSync(file, "utf8"), "{ not a registry", "not rewritten");
 	assert.ok(!existsSync(`${file}.corrupt`), "not even read: a read moves a corrupt file aside");
@@ -209,7 +237,7 @@ test("README: a job that ended while nobody watched is recorded at the next list
 	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
 	const section = readme.slice(readme.indexOf("## What happens across restarts"), readme.indexOf("## Development"));
 	assert.match(section, /Listings check the jobs nobody holds\./);
-	assert.match(section, /one `kill\(pgid, 0\)` per such job per call/);
+	assert.match(section, /one `kill\(-pgid, 0\)` per such job per call/);
 	assert.match(section, /the footer tick does not re-?read `jobs\.json`/);
 	assert.match(section, /through the same path the reconcile uses/);
 	assert.match(section, /monitor_list[\s\S]*ends with a line saying (it is |they are |so)/);
