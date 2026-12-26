@@ -500,13 +500,13 @@ test("AC (b) runtime: a started job is announced once (its record exists by then
 	assert.deepEqual(announced, [1], "one announcement, after the record was added");
 	await waitFor(() => (h.rt.jobs.get("mon-1")!.blocked.blocked ? true : undefined), "the flag");
 	const source = h.rt.footerJobs();
-	assert.deepEqual(source.map(({ id, description, state, blocked, stalled }) => ({ id, description, state, blocked, stalled })), [{ id: "mon-1", description: "build", state: "running", blocked: true, stalled: false }]);
-	assert.equal(formatFooter(source, Date.now())!.text, "monitor 1 running · ⛔ mon-1 build 0s");
+	assert.deepEqual(source.jobs.map(({ id, description, state, blocked, stalled }) => ({ id, description, state, blocked, stalled })), [{ id: "mon-1", description: "build", state: "running", blocked: true, stalled: false }]);
+	assert.equal(formatFooter(source.jobs, Date.now())!.text, "monitor 1 running · ⛔ mon-1 build 0s");
 	h.rt.stop({ taskId: "all" });
 	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
 	const after = h.rt.footerJobs();
-	assert.equal(after[0].blocked, false);
-	assert.equal(formatFooter(after, Date.now())!.text, "monitor 0 running · mon-1 build killed");
+	assert.equal(after.jobs[0].blocked, false);
+	assert.equal(formatFooter(after.jobs, Date.now())!.text, "monitor 0 running · mon-1 build killed");
 	assert.deepEqual(announced, [1], "a stop changes no job set");
 
 	const file = join(mkdtempSync(join(tmpdir(), "pi-monitor-rt-")), "not-a-dir");
@@ -575,15 +575,15 @@ test("/monitors: each job line carries the events delivered by its watches (also
 });
 
 test("isStalled ignores a dead job even if its watch flag is up (pins the state guard): a killed record with a watch whose flag says stalled → no ⚠, no `stalled` on the list, details false", () => {
-	const h = harness();
+	const h = harness({ sessionCwd: () => "/tmp" }); // the session of the record built below: the footer shows a job of another directory only when touched
 	const now = Date.now();
 	// State built by hand (no process): the record says killed, a watch is still registered for it with its flag up — the state of the SIGTERM→SIGKILL window, or of a bug.
 	// endedAt is `now` (taken after the runtime's boot): the footer shows outcomes since the boot, and this test reads the flag through the footer source.
 	h.rt.jobs.add({ id: "mon-7", description: "dead", command: "sleep 30", cwd: "/tmp", pid: 1, pgid: 1, startedAt: now - 5_000, state: "killed", exit: { code: null, signal: "SIGTERM" }, endedAt: now, logs: logPaths(h.dir, "mon-7"), policy: resolveWatchPolicy({ stallMs: 1_000 }), blocked: notBlocked(), watch: { status: "attached" } });
 	const core = new WatchCore({ id: "mon-7", description: "dead", kind: "bash", deliver: () => {} });
 	h.rt.watches.add({ core, bash: { core, stalled: true } as unknown as BashWatch });
-	assert.equal(h.rt.footerJobs().find((job) => job.id === "mon-7")!.stalled, false, "a dead job is never stalled, whatever its watch says");
-	assert.doesNotMatch(formatFooter(h.rt.footerJobs(), now)!.text, /⚠/);
+	assert.equal(h.rt.footerJobs().jobs.find((job) => job.id === "mon-7")!.stalled, false, "a dead job is never stalled, whatever its watch says");
+	assert.doesNotMatch(formatFooter(h.rt.footerJobs().jobs, now)!.text, /⚠/);
 	assert.doesNotMatch(h.rt.list().text, /stalled/, h.rt.list().text);
 	assert.equal(h.rt.list().details.jobs.find((job) => job.taskId === "mon-7")!.stalled, false);
 	core.dispose();

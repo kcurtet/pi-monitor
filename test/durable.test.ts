@@ -124,7 +124,7 @@ test("AC (e): a running job with ttl_ms 60000 → at 60 s it is killed (no survi
 	assert.equal(final.reason, "killed(ttl)", "the watch hears why the job died");
 	assert.match(final.text, /Watch ended \(killed\(ttl\)\) after \d+s\./);
 	assert.equal(readRegistry(h)!.jobs[0].killReason, "ttl", "recorded on disk");
-	assert.equal(formatFooter(h.rt.footerJobs(), Date.now())!.text, "monitor 0 running · mon-1 ttl killed");
+	assert.equal(formatFooter(h.rt.footerJobs().jobs, Date.now())!.text, "monitor 0 running · mon-1 ttl killed");
 });
 
 test("AC (f): a job whose TTL expired while pi was down → killed at reconcile and recorded killed(ttl)", { timeout: 20_000 }, async () => {
@@ -223,7 +223,7 @@ test("reconcile: the blocked marker is replayed from the last lines (a marker wi
 	assert.equal(job.blocked.blocked, true, "replayed at session start");
 	assert.equal(job.blocked.question, "Deploy?");
 	assert.equal(h2.notices.length, 0, "no notice without a watch");
-	const footer = formatFooter(h2.rt.footerJobs(), Date.now())!;
+	const footer = formatFooter(h2.rt.footerJobs().jobs, Date.now())!;
 	assert.match(footer.text, /⛔ mon-1 blocked \d+s/);
 	assert.doesNotMatch(footer.text, /mon-2/, "an outcome of an earlier runtime is not this session's footer business (the job is still in monitor_list)");
 	assert.match(h2.rt.list().text, /^- mon-1 \[bash\] blocked — running \d+s, blocked: Deploy\?, watch ended\(detached\)\n- mon-2 \[bash\] ended in one — exit 0 after \d+s, watch ended\(exit\)$/);

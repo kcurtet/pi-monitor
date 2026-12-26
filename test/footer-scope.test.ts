@@ -140,9 +140,10 @@ test("AC (d): jobs only in B, none touched → A's footer is `monitor 1 running 
 	await waitGone(a, "mon-1");
 	assert.equal(footerLine(a)!.text, "monitor 0 running · mon-1 b one killed");
 
-	// A fresh session in A, nothing of its own: no running job anywhere, nothing ended since it started → no line.
+	// A fresh session in A: nothing runs anywhere and nothing of its own ended since it started → no line (the two ended jobs of B
+	// are the registry's business: reconcile lists them in its notice, the footer does not).
 	const next = peer(a, A);
-	assert.equal(next.rt.reconcile(), undefined);
+	assert.match(next.rt.reconcile()!.text, /0 jobs from an earlier pi session are still running, unwatched; 2 jobs ended since the last shutdown\./);
 	assert.deepEqual(next.rt.footerJobs(), { jobs: [], elsewhere: 0 });
 	assert.equal(footerLine(next), undefined, "the status is cleared as today");
 });
@@ -150,7 +151,7 @@ test("AC (d): jobs only in B, none touched → A's footer is `monitor 1 running 
 test("a record with no cwd (a file `isStoredJobLike` accepts) is shown in full, never collapsed", { timeout: 20_000 }, () => {
 	const a = session(A);
 	const now = Date.now();
-	const record: JobRecord = { id: "mon-7", description: "legacy", command: "sleep 30", cwd: A, pid: 1, pgid: 1, startedAt: now - 5_000, state: "running", exit: undefined, endedAt: undefined, logs: logPaths(a.dir, "mon-7"), policy: resolveWatchPolicy({}), blocked: notBlocked(), watch: { status: "ended" } };
+	const record: JobRecord = { id: "mon-7", description: "legacy", command: "sleep 30", cwd: A, pid: 1, pgid: 1, startedAt: now - 5_000, state: "running", exit: undefined, endedAt: undefined, logs: logPaths(a.dir, "mon-7"), policy: resolveWatchPolicy({}), blocked: notBlocked(), watch: { status: "attached" } };
 	delete (record as { cwd?: string }).cwd;
 	a.rt.jobs.add(record);
 	const source = a.rt.footerJobs();
@@ -170,4 +171,13 @@ test("TTL-killed here: a job of B whose TTL expired is killed by A's reconcile �
 	assert.deepEqual(source.jobs.map((job) => [job.id, job.state]), [["mon-1", "killed"]]);
 	assert.equal(source.elsewhere, 0);
 	assert.equal(footerLine(a)!.text, "monitor 0 running · mon-1 ttl killed");
+});
+
+test("started here is shown in full whatever directory the record says (the recorded cwd and the session's cwd are the same in pi; this pins the start as a touch of its own)", { timeout: 20_000 }, async () => {
+	const a = session(A, { cwd: B }); // every job it starts is recorded in B, as a spawn from another directory would be
+	a.start("sleep 30", { description: "elsewhere by record" });
+	const source = a.rt.footerJobs();
+	assert.deepEqual(source.jobs.map((job) => job.id), ["mon-1"]);
+	assert.equal(source.elsewhere, 0);
+	assert.equal(footerLine(a)!.text, "monitor 1 running · mon-1 elsewhere by record 0s");
 });

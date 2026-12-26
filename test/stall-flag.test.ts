@@ -28,8 +28,8 @@ test("AC (e) quiet: stallMs 1200 — a job silent for 1.2 s → one stalled noti
 	assert.equal(groupAlive(pgid), true, "a stall never kills the job");
 	assert.equal(jobState(h).state, "running");
 	assert.equal(stalledFlag(h), true, "the flag is the watch's (read here through the footer source)");
-	assert.equal(h.rt.footerJobs()[0].stalled, true);
-	assert.match(formatFooter(h.rt.footerJobs(), Date.now())!.text, /⚠ mon-1 build \d+s/);
+	assert.equal(h.rt.footerJobs().jobs[0].stalled, true);
+	assert.match(formatFooter(h.rt.footerJobs().jobs, Date.now())!.text, /⚠ mon-1 build \d+s/);
 	assert.match(h.rt.list().text, /^- mon-1 \[bash\] build — running \d+s, stalled, watch attached$/);
 	assert.equal(h.rt.list().details.jobs[0].stalled, true);
 	await waitFor(() => (h.rt.watches.get("mon-1")!.core.startedAt > 0 && stalledFlag(h) ? true : undefined), "the flag", 100).catch(() => {});
@@ -39,7 +39,7 @@ test("AC (e) quiet: stallMs 1200 — a job silent for 1.2 s → one stalled noti
 
 	// Output resumes at 3 s: the flag goes down with the line, the footer and the list follow.
 	await waitFor(() => (stalledFlag(h) ? undefined : true), "the flag to clear with the new output", 4_000);
-	assert.doesNotMatch(formatFooter(h.rt.footerJobs(), Date.now())!.text, /⚠/);
+	assert.doesNotMatch(formatFooter(h.rt.footerJobs().jobs, Date.now())!.text, /⚠/);
 	assert.match(h.rt.list().text, /^- mon-1 \[bash\] build — running \d+s, watch attached$/);
 	assert.equal(groupAlive(pgid), true);
 	// The job is silent again after `resumed`: a new silent period raises the flag again, with a new notice.
@@ -77,7 +77,7 @@ test("AC (f) quiet: no stallMs → a silent job raises nothing: no notice, no fl
 	assert.deepEqual(h.notices, []);
 	assert.equal(stalledFlag(h), false);
 	assert.match(h.rt.list().text, /^- mon-1 \[bash\] desc — running \d+s, watch attached$/);
-	assert.doesNotMatch(formatFooter(h.rt.footerJobs(), Date.now())!.text, /⚠/);
+	assert.doesNotMatch(formatFooter(h.rt.footerJobs().jobs, Date.now())!.text, /⚠/);
 	await h.stopAll();
 });
 

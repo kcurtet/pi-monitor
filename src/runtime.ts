@@ -20,7 +20,7 @@ import { observeJob, type BashJob, type JobStream } from "./bash-job.ts";
 import { groupAlive } from "./job.ts";
 import { createBashWatch, STDERR_TAG, watchBashJob, type BashWatch } from "./bash-watch.ts";
 import { feedLine, notBlocked } from "./blocked.ts";
-import { formatFooter, type FooterJob } from "./footer.ts";
+import { formatFooter, type FooterJob, type FooterSource } from "./footer.ts";
 import { JobRegistry, UNKNOWN_EXIT, watchEndReason, type JobExit, type JobKillReason, type JobRecord, type JobState } from "./jobs.ts";
 import { formatDetachedJobs, formatJobEnded, lastLines, tailLines } from "./notice.ts";
 import { logDirectory, type LogPaths } from "./paths.ts";
@@ -39,7 +39,16 @@ export interface MonitorRuntimeOptions {
 	/** Id assigner (`mon-N`); default: one counter per runtime. */
 	nextId?: () => string;
 	logDirectory?: string;
+	/** The directory a job started here is recorded in (its `cwd`); default: `process.cwd()` at the start. */
 	cwd?: string;
+	/**
+	 * The session's working directory, read whenever the footer is rendered
+	 * (the footer is scoped to it: a job recorded in another directory is
+	 * shown in full only when this runtime touched it). Default: `process.cwd()`.
+	 * A function, not the static `cwd` above: pi never changes directory, and
+	 * a test pins it without touching the process.
+	 */
+	sessionCwd?: () => string;
 	now?: () => number;
 	pollMs?: number;
 	/** Events debounce (default 2 s). */
@@ -94,6 +103,14 @@ export class MonitorRuntime {
 	private readonly ttlTimers = new Map<string, () => void>();
 	/** The jobs this runtime did not start and observes (another session's): their exit is recorded only over a `running` record. */
 	private readonly observed = new Set<string>();
+	/**
+	 * The ids this runtime touched — a job it started, attached a watch to,
+	 * stopped or TTL-killed — kept for the footer: a job of another directory
+	 * stays in this session's footer in full after its watch ended at the
+	 * deadline and after the job ended, so it outlives the handle (released at
+	 * `shutdown`) and the watch. It lives as long as the runtime.
+	 */
+	private readonly touched = new Set<string>();
 	private readonly store: RegistryStore;
 	private readonly setTimer: NonNullable<MonitorRuntimeOptions["setTimer"]>;
 	/** When this runtime last shut down (saved in the registry); null until then. */
@@ -305,9 +322,29 @@ export class MonitorRuntime {
 		return (this.delivered.get(taskId) ?? 0) + (watch?.bash ? watch.core.events.eventCount : 0);
 	}
 
-	/** What the footer shows (`./footer.ts`): the jobs of this runtime with the job-level blocked flag and the watch-level stalled one. */
-	footerJobs(): FooterJob[] {
-		return this.jobs.list().filter((job) => job.state === "running" || (job.endedAt ?? 0) >= this.bootAt).map((job) => ({ id: job.id, description: job.description, startedAt: job.startedAt, endedAt: job.endedAt, state: job.state, exit: job.exit, blocked: job.blocked.blocked, stalled: this.isStalled(job) }));
+	/**
+	 * What the footer shows (`./footer.ts`): the jobs **about this session** —
+	 * recorded in the session's directory, touched by this runtime, or recorded
+	 * without a directory (a defensive default: never hidden) — with the
+	 * job-level blocked flag and the watch-level stalled one, each still under
+	 * the footer's own rule: running now, or ended since this runtime started.
+	 * Plus how many other jobs are running: the footer collapses them into one
+	 * count. A job of another directory that ended without this runtime
+	 * touching it is in neither (it is in `monitor_list` / `/monitors`).
+	 */
+	footerJobs(): FooterSource {
+		const sessionCwd = (this.options.sessionCwd ?? (() => process.cwd()))();
+		const jobs: FooterJob[] = [];
+		let elsewhere = 0;
+		for (const job of this.jobs.list()) {
+			const recorded: string | undefined = job.cwd; // the stored shape is not validated: a record may carry none
+			if (recorded !== undefined && recorded !== sessionCwd && !this.touched.has(job.id)) {
+				if (job.state === "running") elsewhere++;
+				continue;
+			}
+			if (job.state === "running" || (job.endedAt ?? 0) >= this.bootAt) jobs.push({ id: job.id, description: job.description, startedAt: job.startedAt, endedAt: job.endedAt, state: job.state, exit: job.exit, blocked: job.blocked.blocked, stalled: this.isStalled(job) });
+		}
+		return { jobs, elsewhere };
 	}
 
 	/**
@@ -411,6 +448,7 @@ export class MonitorRuntime {
 			// A job that could not be spawned has no record: nothing runs, nothing to attach to.
 			const handle = watch.job;
 			this.handles.set(id, handle);
+			this.touched.add(id); // started here: this session's footer shows it, whatever directory it is recorded in
 			this.jobs.add({
 				id,
 				description,
@@ -570,6 +608,7 @@ export class MonitorRuntime {
 		if (existing) return existing;
 		const handle = observeJob({ id: job.id, pid: job.pid, pgid: job.pgid, logs: job.logs, pollMs: this.options.pollMs, escalateMs: this.options.escalateMs });
 		this.observed.add(job.id);
+		this.touched.add(job.id); // taken in hand from here (a watch attached, a stop or a TTL kill): this session's footer keeps it
 		handle.onExit((exit) => this.recordExit(job.id, exit));
 		handle.onLine((line, stream) => this.onJobLine(handle, job.id, line, stream));
 		this.handles.set(job.id, handle);
