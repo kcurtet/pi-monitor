@@ -8,13 +8,35 @@
 
 import { questionText } from "./blocked.ts";
 import { formatElapsed } from "./footer.ts";
-import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, type WatchPolicy } from "./policy.ts";
+import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, InvalidNotifyOn, type RefusalResult, type WatchPolicy } from "./policy.ts";
 import type { LogPaths } from "./paths.ts";
 
 const seconds = (ms: number) => Math.max(0, Math.round(ms / 1000));
 
 const MINUTES = DEFAULT_TIMEOUT_MS / 60000;
 const HOURS = MAX_TIMEOUT_MS / 3_600_000;
+
+/**
+ * The `notifyOn` parameter's description (`monitor` and `monitor_attach` share it): the format
+ * with its example, so it is not guessed — so an agent does not write `/tick/` and get a regex
+ * that matches the delimiters.
+ */
+export const NOTIFY_ON_TEXT = "JavaScript regular expression, written as tick, /tick/ or /tick/i: a leading / opens the literal spelling (closed by the next unescaped /, the rest flags i, m, s); a pattern that itself starts with a slash escapes it (\\/api\\/). Case-sensitive unless i. Only output lines matching it become events — everything still goes to the log files. For chatty output.";
+
+/**
+ * A `notifyOn` that does not compile: one line for the model — the pattern as given, the
+ * engine's reason, the format — and the structured `details` for scripts; `isError` makes pi
+ * flag the result as the error it is (a thrown error would lose the details, extensions.md
+ * "Signaling errors"). `consequence` says what did not happen (`Nothing was started.` / `No
+ * watch was created; the job's policy is untouched.`).
+ */
+export function formatInvalidNotifyOn(err: InvalidNotifyOn, consequence: string): RefusalResult {
+	return {
+		text: `${err.message} ${consequence} Write it as tick, /tick/ or /tick/i (flags i, m, s); a pattern that itself starts with a slash escapes it (\\/api\\/).`,
+		details: { parameter: "notifyOn", pattern: err.pattern, reason: err.reason },
+		isError: true,
+	};
+}
 
 /** What a blocked job asks of the agent, in short (the notice carries the full instruction). */
 const BLOCKED_SHORT = "Ask the user in chat; do not kill or re-run the job before the answer; once it arrives, monitor_stop it and re-run it with the answer, or have the user run the step.";
@@ -74,7 +96,7 @@ export function formatStarted(view: { id: string; description: string; kind: "co
  */
 export function formatQuietPolicy(policy: WatchPolicy, kind: "command" | "websocket" = "command"): string {
 	const parts: string[] = [];
-	if (policy.notifyOn) parts.push(`Only lines matching ${policy.notifyOn} become events (everything still goes to the log files).`);
+	if (policy.notifyOn) parts.push(`Only lines matching /${policy.notifyOn.source}/${policy.notifyOn.flags} become events (everything still goes to the log files).`); // the effective regex as JS prints it: /tick/, /tick/i
 	if (kind === "command" && policy.stallMs > 0) parts.push(`If the job prints nothing for ${seconds(policy.stallMs)}s you get a stalled notice (the job is never killed for it).`);
 	return parts.length === 0 ? "" : ` ${parts.join(" ")}`;
 }

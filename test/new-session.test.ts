@@ -266,3 +266,25 @@ test("glue source: no module-scope `pi` — each factory call builds its runtime
 	assert.doesNotMatch(glue, /^const pi\b/m, "no module-scope `const pi`");
 	assert.match(glue, /export default function monitorExtension\(pi: ExtensionAPI\) \{[\s\S]*?new MonitorRuntime\(\{ deliver: \(notice\) => notify\(pi, notice\)/, "the runtime's deliver closes over the factory's own parameter");
 });
+
+test("#16: monitor with an invalid notifyOn answers an error result (isError: true, one line quoting the pattern and the regex error, nothing started) — the execute does not reject", { timeout: 20_000 }, async () => {
+	const factory = await loadGlue();
+	const session = fakeSession();
+	factory(session.api);
+	await session.start({ type: "session_start", reason: "startup" });
+	try {
+		for (const pattern of ["[", "/(/", "/tick/g"]) {
+			const result = (await session.tools.get("monitor")!.execute(`call-${pattern}`, { command: "sleep 30", description: "d", notifyOn: pattern }, undefined, undefined, session.ctx)) as { content: { text: string }[]; details: Record<string, unknown>; isError?: boolean };
+			assert.equal(result.isError, true, `notifyOn ${JSON.stringify(pattern)}: pi flags the result as an error`);
+			assert.equal(result.content.length, 1);
+			const text = result.content[0].text;
+			assert.ok(!text.includes("\n") && text.includes(JSON.stringify(pattern)), `one line quoting the pattern: ${text}`);
+			assert.match(text, /Invalid regular expression|flags i, m, s/, text);
+			assert.equal(result.details.taskId, undefined);
+		}
+		const list = await session.call("monitor_list");
+		assert.deepEqual(list.details.jobs, [], "no job was started");
+	} finally {
+		await session.shutdown();
+	}
+});

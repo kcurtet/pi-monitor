@@ -7,7 +7,9 @@
  *
  * Shape: `{ version: 1, lastShutdownAt, nextId, jobs: [...] }`, one entry
  * per job record. A record's `policy.notifyOn` is a `RegExp` in memory and
- * travels as its `source` (no flags exist), recompiled on load. Every record
+ * travels as its text (`notifyOnText`: the bare source, or `/source/flags`),
+ * recompiled on load through the same grammar the tool parameter takes.
+ * Every record
  * carries `updatedAt`; `merge` resolves an id present on both sides in favour
  * of the higher stamp — the last writer of a *record* wins, never the last
  * writer of the file, so a job another pi session added is never lost.
@@ -17,7 +19,7 @@
 
 import { feedLine, notBlocked, type BlockedFlag } from "./blocked.ts";
 import type { JobRecord, WatchStatus } from "./jobs.ts";
-import { DEFAULT_TTL_MS } from "./policy.ts";
+import { DEFAULT_TTL_MS, compileNotifyOn, notifyOnText } from "./policy.ts";
 
 export const REGISTRY_VERSION = 1;
 /** The file name, beside the logs: `<agent dir>/pi-monitor/jobs.json`. */
@@ -38,7 +40,7 @@ export function emptyRegistry(): RegistryFile {
 	return { version: REGISTRY_VERSION, lastShutdownAt: null, nextId: 1, jobs: [] };
 }
 
-/** What a job record looks like once serialised: the same, with `policy.notifyOn` as its source. */
+/** What a job record looks like once serialised: the same, with `policy.notifyOn` as its text (`notifyOnText`). */
 interface StoredJob extends Omit<JobRecord, "policy"> {
 	policy: Omit<JobRecord["policy"], "notifyOn"> & { notifyOn?: string };
 }
@@ -46,7 +48,7 @@ interface StoredJob extends Omit<JobRecord, "policy"> {
 function toStored(job: JobRecord): StoredJob {
 	const { policy, ...rest } = job;
 	const { notifyOn, ...quiet } = policy;
-	return { ...rest, policy: { ...quiet, notifyOn: notifyOn?.source } };
+	return { ...rest, policy: { ...quiet, notifyOn: notifyOn ? notifyOnText(notifyOn) : undefined } };
 }
 
 function toRecord(stored: StoredJob): JobRecord {
@@ -55,10 +57,10 @@ function toRecord(stored: StoredJob): JobRecord {
 	return { ...rest, policy: { ...quiet, notifyOn: compileOrNone(notifyOn) }, blocked: rest.blocked ?? notBlocked() };
 }
 
-function compileOrNone(source: string | undefined): RegExp | undefined {
-	if (source === undefined) return undefined;
+function compileOrNone(pattern: string | undefined): RegExp | undefined {
+	if (pattern === undefined) return undefined;
 	try {
-		return new RegExp(source);
+		return compileNotifyOn(pattern);
 	} catch {
 		return undefined; // a pattern that no longer compiles is no filter
 	}

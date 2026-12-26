@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { after } from "node:test";
 
@@ -366,4 +366,31 @@ test("a failed registry write is reported once per runtime (console.error), and 
 		console.error = original;
 		chmodSync(h.dir, 0o700);
 	}
+});
+
+test("#16: a flagged notifyOn survives the reload — the registry stores /tick/i, and a later session's monitor_attach (no policy parameter) restores the same regex, flag included", { timeout: 20_000 }, async () => {
+	const h1 = harness({ flushMs: 150 });
+	h1.start('sleep 30', { notifyOn: "/tick/i", persistent: true, description: "flagged" });
+	const onDisk = JSON.parse(readFileSync(registryPath(h1), "utf8")) as { jobs: { policy: { notifyOn?: string } }[] };
+	assert.equal(onDisk.jobs[0].policy.notifyOn, "/tick/i", "the flags travel in the registry text");
+	h1.rt.shutdown();
+	await sleep(50);
+	const h2 = second(h1, { flushMs: 150 });
+	h2.rt.reconcile();
+	const restored = h2.rt.attach({ taskId: "mon-1" });
+	assert.equal(restored.details.attached, true);
+	assert.equal(restored.details.policyRestored, true);
+	assert.equal(restored.details.notifyOn, "/tick/i", "the attach result names the restored regex with its flag");
+	assert.match(restored.text, /Only lines matching \/tick\/i become events/, restored.text);
+	const re = h2.rt.jobs.get("mon-1")!.policy.notifyOn;
+	assert.equal(re?.source, "tick");
+	assert.equal(re?.flags, "i", "the reloaded policy compiles the same regex as the first session's");
+	// The restored filter works on the new output: a TICK line is an event, a tock line is not (written by a second process into the job's log).
+	appendFileSync(logPaths(h2.dir, "mon-1").stdout, "tock 1\n");
+	await sleep(200);
+	assert.deepEqual(h2.events().flatMap((n) => n.lines), [], "tock is not an event");
+	appendFileSync(logPaths(h2.dir, "mon-1").stdout, "TICK 2\n");
+	const delivered = await waitFor(() => (h2.events().flatMap((n) => n.lines).length >= 1 ? h2.events() : undefined), "the TICK line", 1_500).catch(() => []);
+	assert.deepEqual(delivered.flatMap((n) => n.lines), ["TICK 2"], "TICK is, under the restored /tick/i");
+	await h1.stopAll();
 });
