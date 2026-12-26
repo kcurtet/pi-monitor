@@ -128,6 +128,22 @@ export function lastLines(text: string): string[] {
 	return lines.slice(-MAX_EVENTS_PER_NOTICE);
 }
 
+/** How many log lines `/monitors <id>` shows of each log. */
+export const MONITORS_TAIL_LINES = 30;
+
+/**
+ * The last `max` lines of a log file's content for `/monitors <id>`: every
+ * line as it is on disk (blank ones included — it is the job's output, shown
+ * verbatim), the final newline not counted as a line, each cut to
+ * `MAX_LINE_LENGTH`.
+ */
+export function tailLines(text: string, max: number = MONITORS_TAIL_LINES): string[] {
+	if (text === "") return [];
+	const lines = text.split("\n");
+	if (lines.at(-1) === "") lines.pop();
+	return lines.slice(-max).map(truncateLine);
+}
+
 /** What `monitor_attach` needs to say about a job that already ended. */
 export interface EndedJobView extends JobStateView {
 	id: string;

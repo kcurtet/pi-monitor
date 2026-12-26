@@ -13,6 +13,18 @@ A **job** is the process `monitor` started (its own process group, output in two
 - **Attaching to an ended job** returns its exit (`exit 0`, `signal SIGTERM`, …) and its last lines instead, and creates no watch: the last 15 lines of each log file (the per-notice cap), each cut to 500 characters, stderr tagged `[stderr]`. Jobs stay listed for the rest of the session after they end.
 - **`monitor_stop` is the only way to kill a job on request.** It signals the whole process group (SIGTERM, SIGKILL after 5 s) and ends the watch *silently* — there is no "stopped" notice, and events still pending at that moment are dropped on purpose (an explicit stop asks for no notice; the log files are the source of truth). `taskId: "all"` stops every running job and WebSocket watch; with nothing running it says so. A job that already ended has nothing to stop: its watch ended with it, and a background child it left behind is not killed on request (see `&` below). Leaving the session is the other way a job ends: `session_shutdown` kills every job started in the session, watched or not, orphans of `&` included — the durable-registry ticket changes that.
 
+## Footer status line
+
+While there is something to show, pi's footer carries **one `pi-monitor` status line** (it shares the footer's status line with the other extensions and is cut to the terminal width, so it stays compact):
+
+```
+monitor 5 running · ⛔ mon-3 deploy 5s · ⚠ mon-4 test 1m 05s · mon-1 build 12s · +2 more
+```
+
+- A **running count**, then per job `id short-description` (cut to 20 characters) and its outcome: the elapsed time (`12s`, `1m 05s`, `2h 13m`) while it runs, `exit N` (or `signal X`) once it exited, `killed` once `monitor_stop` got it. Blocked jobs come first with `⛔`, then stalled ones with `⚠` (the flag the quiet-watches ticket produces; it is rendered from now on), then the rest by start time. At most 3 jobs are listed, then `+N more` — `/monitors` has them all.
+- It shows the jobs running now **plus the jobs that ended in this session**, so their outcome stays visible; jobs that ended in an earlier pi runtime are not shown (nothing survives a restart until the durable-registry ticket). With no job to show the status is cleared and the footer is back to its two built-in lines.
+- It updates every second while a job runs. Colours come from the pi theme, per job: `error` for a blocked job, `warning` for a stalled one, `dim` otherwise. No status is set in print/JSON mode (there is no footer).
+
 ## Blocked: asking the user for a decision
 
 A job's stdin is closed, so a command that needs a human decision cannot ask. A wrapper that must wait for a person prints the marker and **keeps running** (it never exits on it):
@@ -39,7 +51,7 @@ Rules that go with it: the job's stdin is closed (`stdio: "ignore"`), so prefer 
 | `monitor_stop` | Kill a job by `taskId` — its whole process group (SIGTERM, SIGKILL after 5 s), no notice — or `"all"` for every running monitor |
 | `monitor_list` | List the session's jobs, running first, each with its watch status (`attached` / `ended(deadline)` / …), `blocked: <question>` while a job is blocked, and the exit of the ended ones; then the WebSocket watches |
 
-`/monitors` lists the same from the UI. Events are batched (≤2s) and capped per notification; overflow drops oldest lines and reports the drop count.
+`/monitors` lists every job of the session from the UI — one line each: state, blocked question, watch status, `N events` (its watches' event count) and both log paths — then the WebSocket watches. `/monitors <id>` shows that job's last **30 log lines**: stdout first, then stderr below, tagged `[stderr]`, only when it has output (the two logs are separate files, so they cannot be interleaved). Both are one multi-line message (back-to-back notifications replace each other in the TUI), and an unknown id says so. Events are batched (≤2s) and capped per notification; overflow drops oldest lines and reports the drop count.
 
 ## Job output and logs
 
@@ -52,7 +64,7 @@ Watch ids are per-session counters, so two pi sessions running jobs at the same 
 Requires Node ≥ 24 (tests and typecheck run directly on the TypeScript sources — no build step, no dependencies, no `node_modules`).
 
 ```
-index.ts            glue: tools, /monitors, session hook, notice delivery (sendMessage)
+index.ts            glue: tools, /monitors, the footer status line (setStatus under one key), session hooks, notice delivery (sendMessage)
 src/policy.ts        pure: constants (deadlines, caps) + watch policy resolution
 src/jobs.ts          pure: the job registry — one record per job (state, exit, last watch policy, watch status)
 src/task-id.ts       pure: `mon-N` id assignment
@@ -62,7 +74,9 @@ src/results.ts       pure: the text of the tool results (monitor, monitor_attach
 src/paths.ts         pure: log directory and per-job log file paths
 src/blocked.ts       pure: the blocked protocol — the `::monitor-blocked::` marker and the job flag it raises (once per silent period)
 src/watch-core.ts    pure: watch lifecycle shared by command and ws watches (batching, deadline, blocked notice, final notice)
-src/registry.ts      pure: attached watches map + the monitor_list and /monitors text
+src/registry.ts      pure: attached watches map + the monitor_list and /monitors text (list line, per-job tail)
+src/footer.ts        pure: the footer status line — running count, per-job outcome, blocked/stalled first, +N more (segments with a tone)
+src/footer-controller.ts  Node: shows the line through an injected sink, refreshes it every second only while a job runs
 src/job.ts           Node: detached spawn with log file descriptors, process-group kill
 src/bash-job.ts      Node: a started job observed for its whole life — it reads its own two logs (onLine, watch or not), exit listeners, kill
 src/bash-watch.ts    Node: a watch on a bash job = a subscription to the job's lines + watch core (start a job, or attach to a running one)
@@ -76,7 +90,7 @@ Pure modules import nothing beyond Node built-ins (never the pi packages); every
 - **Tests:** `node --test` from the repo root (≈13 s; it spawns and kills real processes).
 - **Typecheck:** `npx -y -p typescript tsc -p tsconfig.check.json`. The config resolves pi's type definitions from the installed pi (`~/.pi/agent/install/releases/<version>/node_modules`) and emits nothing; TypeScript itself comes from the npx cache, not the repo. When pi is upgraded, bump the release path in `tsconfig.check.json`.
 - **Dev loop:** symlink the checkout into pi's extensions directory and reload in a session — `ln -s /path/to/pi-monitor ~/.pi/agent/extensions/pi-monitor`, then `/reload`. If the extension is also installed as a package (settings `packages`), disable that entry while developing so two copies do not register the same tools.
-- **Headless smoke test:** `pi -ne -ns -nc --no-session -e ./index.ts -p 'reply with exactly: ok'` must print `ok` with nothing on stderr. To exercise a watch end to end: `pi -ne -ns -nc --no-session -e ./index.ts -p "Use the monitor tool with command 'echo smoke-ok' and description 'smoke', then keep calling monitor_list until the notification arrives and reply with the text it carried"` → prints `smoke-ok`. To exercise deadline → attach → stop: monitor `sleep 600` with `timeout_ms: 5000`, keep calling `monitor_list` until the deadline notice, `monitor_attach` it, `monitor_stop` with `taskId: "all"`, then `monitor_list` → the job is listed as `killed … watch ended(stopped)`. Check the kill by process group, never by command name (`grep 'sleep 600'` would also match the same job run from another session): take the job's `pgid` from the `details` of a `monitor_list` made while it ran — the same number as the `pid` its deadline notice names, since a job leads its own process group — and run `kill -0 -- -<pgid>` (fails with "No such process" once the group is gone) or `ps -o pid,pgid,args -g <pgid>` (lists nothing; `-g` matches these jobs because their session id equals their pgid). The two `mon-N.*.log` files it leaves in `~/.pi/agent/pi-monitor/` can be removed by hand.
+- **Headless smoke test:** `pi -ne -ns -nc --no-session -e ./index.ts -p 'reply with exactly: ok'` must print `ok` with nothing on stderr. (Print mode has no footer: the status line and `/monitors` can only be checked in a live session.) To exercise a watch end to end: `pi -ne -ns -nc --no-session -e ./index.ts -p "Use the monitor tool with command 'echo smoke-ok' and description 'smoke', then keep calling monitor_list until the notification arrives and reply with the text it carried"` → prints `smoke-ok`. To exercise deadline → attach → stop: monitor `sleep 600` with `timeout_ms: 5000`, keep calling `monitor_list` until the deadline notice, `monitor_attach` it, `monitor_stop` with `taskId: "all"`, then `monitor_list` → the job is listed as `killed … watch ended(stopped)`. Check the kill by process group, never by command name (`grep 'sleep 600'` would also match the same job run from another session): take the job's `pgid` from the `details` of a `monitor_list` made while it ran — the same number as the `pid` its deadline notice names, since a job leads its own process group — and run `kill -0 -- -<pgid>` (fails with "No such process" once the group is gone) or `ps -o pid,pgid,args -g <pgid>` (lists nothing; `-g` matches these jobs because their session id equals their pgid). The two `mon-N.*.log` files it leaves in `~/.pi/agent/pi-monitor/` can be removed by hand.
 
 ## Install
 

@@ -5,7 +5,7 @@ import { feedLine, notBlocked } from "../src/blocked.ts";
 import { JobRegistry, type JobRecord, watchEndReason } from "../src/jobs.ts";
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, resolveWatchPolicy } from "../src/policy.ts";
 import { logPaths } from "../src/paths.ts";
-import { formatMonitorList, monitorListDetails } from "../src/registry.ts";
+import { formatJobMonitorsLine, formatJobTail, formatMonitorList, monitorListDetails } from "../src/registry.ts";
 
 const T0 = 1_700_000_000_000;
 
@@ -158,4 +158,17 @@ test("monitor_list text: a blocked job shows `blocked: <question>` on its line a
 	const details = monitorListDetails(jobs.list(), [], now).jobs[0];
 	assert.equal(details.blocked, false);
 	assert.equal("question" in details, false, "no question once the flag is down");
+});
+
+test("/monitors line: the monitor_list line plus the events delivered and both log paths; the tail text of a job (last N lines of each log, stderr tagged, only when it has output)", () => {
+	const logs = logPaths("/tmp/pi-monitor", "mon-1");
+	const running = record("mon-1", { description: "build", logs });
+	assert.equal(formatJobMonitorsLine(running, 34, T0 + 12_000), `- mon-1 [bash] build — running 12s, watch attached · 34 events · ${logs.stdout} · ${logs.stderr}`);
+	const tails = { stdout: ["a", "b"], stderr: ["e"] };
+	assert.equal(
+		formatJobTail(running, tails, T0 + 12_000),
+		[`mon-1 (build) — running 12s · last 30 lines`, `Last lines of ${logs.stdout}:`, "a", "b", `Last lines of ${logs.stderr} (tagged [stderr]):`, "[stderr] e"].join("\n"),
+	);
+	assert.equal(formatJobTail(running, { stdout: [], stderr: [] }, T0), `mon-1 (build) — running 0s · last 30 lines\n(no output yet)`);
+	assert.equal(formatJobTail(running, { stdout: [], stderr: ["e"] }, T0), `mon-1 (build) — running 0s · last 30 lines\nLast lines of ${logs.stdout}:\n(no output)\nLast lines of ${logs.stderr} (tagged [stderr]):\n[stderr] e`);
 });

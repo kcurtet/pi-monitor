@@ -7,6 +7,8 @@
 
 import { questionText } from "./blocked.ts";
 import type { JobExit, JobRecord, JobState, WatchStatus } from "./jobs.ts";
+import { MONITORS_TAIL_LINES } from "./notice.ts";
+import type { LogPaths } from "./paths.ts";
 import type { WatchCore } from "./watch-core.ts";
 
 export const NO_MONITORS_TEXT = "No running monitors.";
@@ -72,6 +74,37 @@ export function formatWatchStatus(watch: WatchStatus): string {
 export function formatJobLine(job: JobRecord, now = Date.now()): string {
 	const blocked = job.blocked.blocked ? `, blocked: ${questionText(job.blocked.question)}` : "";
 	return `- ${job.id} [bash] ${job.description} — ${formatJobState(job, now)}${blocked}, watch ${formatWatchStatus(job.watch)}`;
+}
+
+/**
+ * One job line for `/monitors` (the user's command): the `monitor_list` line
+ * plus what the list leaves out — the events the job's watches delivered
+ * (they outlive the watches) and the two log files.
+ */
+export function formatJobMonitorsLine(job: JobRecord, eventsDelivered: number, now = Date.now()): string {
+	return `${formatJobLine(job, now)} · ${eventsDelivered} events · ${job.logs.stdout} · ${job.logs.stderr}`;
+}
+
+/** What `/monitors <id>` needs of a job. */
+export interface JobTailView extends JobStateView {
+	id: string;
+	description: string;
+	logs: LogPaths;
+}
+
+/**
+ * `/monitors <id>`: the job, its state, then the last lines of its stdout
+ * log and — only when it has output — of its stderr log, tagged `[stderr]`.
+ * The two logs are separate files, so they cannot be interleaved: stdout
+ * first, stderr below, each under its path.
+ */
+export function formatJobTail(job: JobTailView, tails: { stdout: string[]; stderr: string[] }, now = Date.now(), max = MONITORS_TAIL_LINES): string {
+	const header = `${job.id} (${job.description}) — ${formatJobState(job, now)} · last ${max} lines`;
+	if (tails.stdout.length === 0 && tails.stderr.length === 0) return `${header}\n(no output yet)`;
+	const body = (lines: string[]) => (lines.length === 0 ? "(no output)" : lines.join("\n"));
+	const out = [header, `Last lines of ${job.logs.stdout}:`, body(tails.stdout)];
+	if (tails.stderr.length > 0) out.push(`Last lines of ${job.logs.stderr} (tagged [stderr]):`, body(tails.stderr.map((line) => `[stderr] ${line}`)));
+	return out.join("\n");
 }
 
 /** One ws watch line (no job behind it: events and runtime, as in v0.1). */
