@@ -16,8 +16,8 @@
  *
  * Quiet policy (`./policy.ts`): with `notifyOn`, only the lines matching it
  * (the raw line, before the tag) become events — the log files keep them all.
- * With `untilExit` the core sends no events notices: the lines wait for the
- * final one (`./watch-core.ts`). With `stallMs` the watch measures the job's
+ * With `untilExit` the core sends no events notices: the lines only reach
+ * the final one (`./watch-core.ts`). With `stallMs` the watch measures the job's
  * silence (`./stall-timer.ts`) — every output line resets it, matching or
  * not — and reports a stall to the runtime (`onStall`), which decides. The
  * `stalled` flag is this watch's (`stalled`), not the job's: it goes with

@@ -149,3 +149,18 @@ test("a ws watch takes notifyOn (only matching frames are events) and the deboun
 	assert.equal(h.rt.watches.size, 0);
 	server.close();
 });
+
+test("#24 AC (f): a ws watch that received 20 frames before it closes → the final notice carries frames 6–20, the tail, like a bash watch", { timeout: 15_000 }, async () => {
+	const server = await wsServer();
+	const h = harness();
+	h.rt.start({ ws: server.url, description: "feed", untilExit: true, persistent: true });
+	await server.connected;
+	for (let i = 1; i <= 20; i++) server.send(`frame ${i}`);
+	await sleep(300); // the frames reached the watch (under untilExit nothing goes out: the debounce is 100 ms)
+	assert.deepEqual(h.events(), []);
+	server.close();
+	const final = await waitFor(() => h.finals()[0], "the final notice on close");
+	assert.equal(final.reason, "socket closed");
+	assert.deepEqual(final.lines, Array.from({ length: 15 }, (_, i) => `frame ${i + 6}`), "frame 6 … frame 20: delivered or not, here never delivered");
+	assert.equal(h.notices.length, 1, "exactly one notice: the final one");
+});
