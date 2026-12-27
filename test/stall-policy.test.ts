@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import { formatFooter } from "../src/footer.ts";
+import { STALLED_HINT } from "../src/notice.ts";
 import { logPaths } from "../src/paths.ts";
 import { harness, waitFor, sleep, waitGone, jobState, stalledFlag, teardown } from "./helpers.ts";
 
@@ -28,6 +29,25 @@ test("stalled notices go out under untilExit and under notifyOn (always delivere
 	assert.ok(later.silentMs! >= 1_450);
 	assert.equal(h2.events().length, 0);
 	await h2.stopAll();
+});
+
+test("#24 AC (h): stallMs, a job that prints 24 lines then falls silent → the stalled notice is its own text, sent at once, unchanged; the exit notice still carries the tail (lines 10–24)", { timeout: 20_000 }, async () => {
+	const h = harness({ flushMs: 150 });
+	h.start('for i in $(seq 1 24); do echo "line $i"; done; sleep 1.5', { stallMs: 600 });
+	const events = await waitFor(() => h.events()[0], "the events notice: first 15 + summary, as today");
+	assert.equal(events.lines.length, 24);
+	assert.ok(events.text.includes("… (+9 more, total 24 events)"), events.text);
+	const stalled = await waitFor(() => h.stalled()[0], "the stalled notice");
+	assert.equal(stalled.isFinal, false);
+	assert.deepEqual(stalled.lines, []);
+	assert.ok(stalled.silentMs! >= 550, `once the silence is stallMs: ${stalled.silentMs} ms`);
+	assert.ok(stalled.text.startsWith("[Monitor mon-1 — desc] Stalled: no output for "), stalled.text);
+	assert.ok(stalled.text.includes(STALLED_HINT) && stalled.text.includes(`Full output: ${logPaths(h.dir, "mon-1").stdout}`), stalled.text);
+	const exit = await waitFor(() => h.finals()[0], "the exit notice", 5_000);
+	assert.equal(exit.reason, "exited cleanly");
+	assert.deepEqual(exit.lines, Array.from({ length: 15 }, (_, i) => `line ${i + 10}`), "the tail, although the lines were delivered as an event before the stall");
+	assert.deepEqual(h.notices.map((n) => n.reason), [undefined, "stalled", "exited cleanly"], "the events notice, the stalled notice, the exit notice — in that order");
+	await waitGone(h);
 });
 
 test("stallMs with a deadline: the flag is the watch's — it goes up while the watch sees the silence and goes down with the watch at the deadline (footer, monitor_list and /monitors agree); no stalled notice afterwards", { timeout: 20_000 }, async () => {

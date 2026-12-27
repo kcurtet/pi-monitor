@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test, { after } from "node:test";
 import { logPaths } from "../src/paths.ts";
-import { harness, waitFor, sleep, stdoutLog, teardown } from "./helpers.ts";
+import { harness, waitFor, waitGone, sleep, stdoutLog, teardown } from "./helpers.ts";
 
 /**
  * The quiet policy as a filter: `notifyOn` (AC a — stdout, stderr and the tag, invalid patterns, on monitor_attach), `untilExit` (AC d) and the debounce with its max-wait (AC b, AC c), real processes on the runtime.
@@ -136,7 +136,7 @@ test("AC (a) quiet: the [stderr] tag is not part of the text notifyOn sees — a
 	assert.equal(readFileSync(logPaths(h.dir, "mon-1").stderr, "utf8"), "err line\n", "the stderr log is unfiltered and untagged");
 	await h.stopAll();
 });
-test("AC (d) quiet: untilExit — lines arrive, no events notice is ever sent; on exit exactly one exit notice, carrying the last lines", { timeout: 20_000 }, async () => {
+test("AC (d) quiet: untilExit — lines arrive, no events notice is ever sent; on exit exactly one exit notice, carrying every line when there are fewer than 15, else the last 15", { timeout: 20_000 }, async () => {
 	const h = harness({ flushMs: 150 });
 	const started = h.start('echo a; echo b; sleep 0.5; echo c', { untilExit: true, persistent: true });
 	assert.equal(started.details.untilExit, true);
@@ -147,6 +147,29 @@ test("AC (d) quiet: untilExit — lines arrive, no events notice is ever sent; o
 	assert.deepEqual(h.notices.map((n) => [n.isFinal, n.reason, n.lines]), [[true, "exited cleanly", ["a", "b", "c"]]], "one exit notice with the job's lines as its last events");
 	assert.ok(h.notices[0].text.includes("Total events: 3"), h.notices[0].text);
 	assert.equal(stdoutLog(h), "a\nb\nc\n", "the log is untouched by the policy");
+
+	const h2 = harness({ flushMs: 150 });
+	h2.start('for i in $(seq 1 24); do echo "line $i"; done', { untilExit: true });
+	const exit24 = await waitFor(() => h2.finals()[0], "the exit notice", 5_000);
+	await sleep(400);
+	assert.equal(h2.events().length, 0, "no events notice either");
+	assert.deepEqual(exit24.lines, Array.from({ length: 15 }, (_, i) => `line ${i + 10}`), "more than 15 lines: the last 15 (line 10 … line 24), in order");
+	assert.ok(exit24.text.includes("Total events: 24. Last events:\nline 10\n"), exit24.text);
+});
+
+test("AC (e): a job that printed 24 complete lines, killed at its ttl (the setTimer seam) → the killed(ttl) notice carries lines 10–24", { timeout: 20_000 }, async () => {
+	const timers: { fn: () => void; ms: number }[] = [];
+	const h = harness({ setTimer: (fn: () => void, ms: number) => (timers.push({ fn, ms }), () => {}) });
+	h.start('for i in $(seq 1 24); do echo "line $i"; done; sleep 30', { persistent: true, ttl_ms: 60_000, untilExit: true });
+	await waitFor(() => (stdoutLog(h).split("\n").length === 25 ? true : undefined), "the 24 lines on disk");
+	assert.equal(timers.length, 1, "the TTL timer");
+	timers[0].fn(); // 60 s pass
+	const final = await waitFor(() => h.finals()[0], "the killed(ttl) notice");
+	assert.equal(final.reason, "killed(ttl)");
+	assert.deepEqual(h.notices, [final], "one notice: the kill's");
+	assert.deepEqual(final.lines, Array.from({ length: 15 }, (_, i) => `line ${i + 10}`), "line 10 … line 24");
+	assert.match(final.text, /\] Watch ended \(killed\(ttl\)\) after \d+s\. Total events: 24\. Last events:\nline 10\n/, final.text);
+	await waitGone(h);
 });
 
 test("untilExit keeps delivering the blocked and the deadline notices (they always trigger a turn)", { timeout: 20_000 }, async () => {

@@ -384,27 +384,49 @@ test("AC (b) blocked: output after the marker lowers the flag; a later marker ra
 	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
 });
 
-test("AC (c) blocked: 200 noisy lines, the marker, 200 more in one burst → the blocked notice carries the marker line and the question; the marker survives the events cap", { timeout: 20_000 }, async () => {
-	// The events batch is held (10 s) so the whole burst (401 lines) is pending when the 1.2 s deadline drains it:
+test("AC (c) blocked: 200 noisy lines, the marker, 200 more in one burst → the blocked notice carries the marker line and the question; the marker survives the events cap (an events notice flushed before the deadline); the deadline notice carries the tail without it", { timeout: 20_000 }, async () => {
+	// The burst is flushed 300 ms after its last line, well before the 1.2 s deadline:
 	// 201 overflows with the marker already in the buffer, i.e. through the real cap (200).
-	const h = harness({ flushMs: 10_000 });
+	const h = harness({ flushMs: 300 });
 	h.start(`for i in $(seq 1 200); do echo "noise $i"; done; echo "${MARKER}"; for i in $(seq 1 200); do echo "after $i"; done; sleep 30`, { timeout_ms: 1_200 });
 	const notice = await waitFor(() => h.blocked()[0], "the blocked notice");
 	assert.equal(notice.question, "Deploy to prod? [y/n]");
 	assert.deepEqual(notice.lines, [MARKER], "the marker line is present");
 	assert.ok(notice.text.endsWith(`\n${MARKER}`), notice.text);
 
+	const events = await waitFor(() => h.notices.find((n) => !n.isFinal && n.reason === undefined), "the events notice flushed before the deadline");
+	assert.equal(events.lines.length, 200, "the pending buffer is capped at 200");
+	assert.ok(events.lines.includes(MARKER), "the marker is in the notice after 200 newer lines");
+	assert.equal(events.lines[0], MARKER, "every line older than the marker went first");
+	assert.ok(!events.lines.some((line) => line.startsWith("noise ")), "the 200 noisy lines are what the cap dropped");
+	assert.deepEqual(events.lines.slice(1, 3), ["after 2", "after 3"], "then the oldest ordinary line once no noise is left");
+	assert.equal(events.lines.at(-1), "after 200");
+	assert.ok(events.text.includes("… (+185 more, total 401 events, 201 dropped (overflow))"), events.text);
+
 	const deadline = await waitFor(() => h.finals().find((n) => n.reason === "deadline"), "the deadline notice");
-	assert.equal(deadline.lines.length, 200, "the pending buffer is capped at 200");
-	assert.ok(deadline.lines.includes(MARKER), "the marker is in the notice after 200 newer lines");
-	assert.equal(deadline.lines[0], MARKER, "every line older than the marker went first");
-	assert.ok(!deadline.lines.some((line) => line.startsWith("noise ")), "the 200 noisy lines are what the cap dropped");
-	assert.deepEqual(deadline.lines.slice(1, 3), ["after 2", "after 3"], "then the oldest ordinary line once no noise is left");
-	assert.equal(deadline.lines.at(-1), "after 200");
-	assert.ok(deadline.text.includes("… (+185 more, total 401 events, 201 dropped (overflow))"), deadline.text);
+	assert.deepEqual(deadline.lines, Array.from({ length: 15 }, (_, i) => `after ${i + 186}`), "the final notice carries the tail: after 186 … after 200");
+	assert.ok(deadline.text.includes("Total events: 401 (201 dropped). Last events:\nafter 186\n"), deadline.text);
+	assert.ok(!deadline.text.includes("… (+"), `no summary line in a final notice: ${deadline.text}`);
+	assert.ok(!deadline.lines.includes(MARKER), "a marker older than 15 lines is not in the tail: its own notice went out");
 	assert.equal(groupAlive(h.rt.jobs.get("mon-1")!.pgid), true);
 	h.rt.stop({ taskId: "all" });
 	await waitGroupGone(h.rt.jobs.get("mon-1")!.pgid, 2_000);
+});
+
+test("#24 AC (d): the default policy, 20 lines, a deadline → the deadline notice carries lines 6–20; the job keeps running and monitor_attach delivers its new output as today", { timeout: 20_000 }, async () => {
+	const h = harness();
+	h.start('for i in $(seq 1 20); do echo "line $i"; done; sleep 0.8; echo late; sleep 30', { timeout_ms: 500 });
+	const deadline = await waitFor(() => h.finals().find((n) => n.reason === "deadline"), "the deadline notice");
+	assert.deepEqual(deadline.lines, Array.from({ length: 15 }, (_, i) => `line ${i + 6}`), "delivered as an event before or not");
+	assert.match(deadline.text, /\] Watch ended \(deadline\) after \d+s\. Total events: 20\. Last events:\nline 6\n/, deadline.text);
+	const pgid = h.rt.jobs.get("mon-1")!.pgid;
+	assert.equal(groupAlive(pgid), true, "the job keeps running");
+	const attached = h.rt.attach({ taskId: "mon-1" });
+	assert.equal(attached.details.attached, true, "monitor_attach on it works as today");
+	const late = await waitFor(() => h.notices.find((n) => !n.isFinal && n.lines.includes("late")), "the new output through the re-attached watch");
+	assert.deepEqual(late.lines, ["late"]);
+	h.rt.stop({ taskId: "all" });
+	await waitGroupGone(pgid, 2_000);
 });
 
 test("AC (d) blocked: the marker printed while unwatched → monitor_attach reports the job as blocked with the question, and creates the watch", { timeout: 20_000 }, async () => {

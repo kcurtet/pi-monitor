@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { MAX_PENDING } from "../src/policy.ts";
+import { MAX_EVENTS_PER_NOTICE, MAX_PENDING } from "../src/policy.ts";
 import { WatchCore, type Notice } from "../src/watch-core.ts";
 
 /**
@@ -37,13 +37,42 @@ test("AC (d) pure: untilExit — lines are buffered (for the final notice) but n
 	assert.equal(notices.length, 1, "nothing follows the final notice");
 });
 
-test("untilExit keeps the buffer's drop-oldest cap: a long output shrinks to the last lines for the exit notice", () => {
-	const { watch } = core({ flushMs: 20, untilExit: true });
-	for (let i = 1; i <= MAX_PENDING + 50; i++) watch.push(`line ${i}`);
-	const lines = watch.events.drain();
-	assert.equal(lines.length, MAX_PENDING);
-	assert.equal(lines[0], "line 51");
-	assert.equal(watch.stats.dropped, 50);
+const seq = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `line ${from + i}`);
+
+test("AC (a) pure: 24 lines under untilExit → the final notice carries the last 15 (line 10 … line 24), in order, nothing dropped; and the tail holds for any length (MAX_PENDING + 50 lines → still the last 15, the overflows counted)", () => {
+	const { watch, notices } = core({ flushMs: 20, untilExit: true });
+	for (let i = 1; i <= 24; i++) watch.push(`line ${i}`);
+	watch.finalize("exited cleanly");
+	assert.deepEqual(notices.map((n) => [n.isFinal, n.lines]), [[true, seq(10, 24)]], `one final notice, lines 10–24 (${MAX_EVENTS_PER_NOTICE} = the tail's size)`);
+
+	const long = core({ flushMs: 20, untilExit: true });
+	for (let i = 1; i <= MAX_PENDING + 50; i++) long.watch.push(`line ${i}`);
+	long.watch.finalize("exited cleanly");
+	assert.deepEqual(long.notices[0].lines, seq(MAX_PENDING + 36, MAX_PENDING + 50), "the tail is the last 15 lines, whatever the length");
+	assert.equal(long.watch.stats.eventCount, MAX_PENDING + 50, "every line counted");
+	assert.equal(long.watch.stats.dropped, 50, "the pending buffer's overflows are still counted");
+});
+
+test("AC (j) pure: fewer than 15 lines, none delivered before the end → the final notice carries them all, in order (as the drained buffer did); zero lines → none, which renders as `(no events)`", () => {
+	const { watch, notices } = core({ flushMs: 20, untilExit: true });
+	for (const line of ["a", "b", "c"]) watch.push(line);
+	watch.finalize("exited cleanly");
+	assert.deepEqual(notices.map((n) => n.lines), [["a", "b", "c"]]);
+	const empty = core({ flushMs: 20 });
+	empty.watch.finalize("deadline");
+	assert.deepEqual(empty.notices.map((n) => [n.reason, n.lines]), [["deadline", []]]);
+});
+
+test("AC (c) pure: a line flushed as an event stays in the tail — the final notice carries it again with the lines that followed (the repeat is the contract); the tail is independent of the buffer", async () => {
+	const { watch, notices, events } = core({ flushMs: 20 });
+	watch.push("first");
+	await sleep(60);
+	assert.deepEqual(events().map((n) => n.lines), [["first"]], "delivered as an event: drained from the buffer");
+	assert.equal(watch.pendingCount, 0);
+	for (const line of ["b1", "b2", "b3", "b4"]) watch.push(line);
+	watch.finalize("exited cleanly");
+	assert.deepEqual(notices.at(-1)!.lines, ["first", "b1", "b2", "b3", "b4"], "the tail: delivered or not");
+	assert.equal(notices.length, 2, "the events notice and the final one, nothing after it");
 });
 
 test("without untilExit the same pushes do produce events notices (the control)", async () => {
