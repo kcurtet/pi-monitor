@@ -65,7 +65,7 @@ test("#25 pure: under untilExit every push leaves pendingCount at 0 and counts â
 		assert.equal(quiet.watch.stats.dropped, 0, `after push ${i}: nothing dropped`);
 	}
 	quiet.watch.flush(); // even called by hand: nothing is pending, so nothing goes out
-	assert.deepEqual(quiet.notices, [], "no events notice, not even from an explicit flush");
+	assert.equal(quiet.notices.length, 0, "no events notice, not even from an explicit flush");
 	quiet.watch.finalize("exited cleanly");
 	assert.deepEqual(quiet.notices.map((n) => [n.isFinal, n.lines]), [[true, seq(286, 300)]], "the final notice carries the tail: line 286 â€¦ line 300");
 
@@ -83,7 +83,7 @@ test("#25 pure: under untilExit every push leaves pendingCount at 0 and counts â
 	assert.equal(watch.stats.dropped, 151, "each overflow evicts one line");
 	assert.ok(watch.events.pending.includes("::monitor-blocked:: Deploy to prod? [y/n]"), "a kept line is dropped last: it survives 51 overflows");
 	assert.equal(watch.events.pending[0], "line 152", "the ordinary lines before it went first");
-	assert.deepEqual(notices, [], "nothing delivered yet: the debounce has not elapsed");
+	assert.equal(notices.length, 0, "nothing delivered yet: the debounce has not elapsed");
 	watch.finalize("exited cleanly");
 	assert.deepEqual(notices.map((n) => [n.isFinal, n.lines]), [[true, Array.from({ length: 15 }, (_, i) => `after ${i + 36}`)]], "the default policy's final notice: the tail, unchanged");
 });
