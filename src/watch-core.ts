@@ -43,7 +43,7 @@ export interface WatchCoreOptions {
 	flushMs?: number;
 	/** Max-wait (default `MAX_WAIT_MS`): the notice goes out at the latest this long after the first pending line. */
 	maxWaitMs?: number;
-	/** Quiet policy: no `events` notices — the lines still reach the final notice (its tail, `./event-buffer.ts`). */
+	/** Quiet policy: no `events` notices and no buffer — a line only counts and joins the tail the final notice carries (`./event-buffer.ts`). */
 	untilExit?: boolean;
 	/** Formats and sends a notice. */
 	deliver: (notice: Notice) => void;
@@ -95,12 +95,18 @@ export class WatchCore {
 	/**
 	 * One output line becomes one event; ignored once the watch has ended.
 	 * `keep` exempts it from the overflow cap (a blocked marker). With
-	 * `untilExit` the line only joins the buffer: the final notice carries it.
+	 * `untilExit` the line only counts and joins the tail — it never enters the
+	 * buffer, so nothing is scheduled and nothing can be dropped; the final
+	 * notice carries the tail.
 	 */
 	push(line: string, keep = false): void {
 		if (this.closed) return;
+		if (this.untilExit) {
+			this.events.record(line);
+			return;
+		}
 		this.events.push(line, keep);
-		if (!this.untilExit) this.scheduleFlush();
+		this.scheduleFlush();
 	}
 
 	/**

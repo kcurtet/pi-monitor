@@ -19,6 +19,26 @@ test("EventBuffer: pushed lines are pending until drained; drain empties the buf
 	assert.equal(buffer.eventCount, 2, "draining must not reset the event total");
 });
 
+test("#25: EventBuffer — a recorded line is counted and joins the tail but never enters the buffer: pending stays empty and dropped stays 0 however many; drain() returns nothing and the tail survives it", () => {
+	const buffer = new EventBuffer();
+	for (let i = 1; i <= 300; i++) buffer.record(`line ${i}`);
+	assert.deepEqual(buffer.pending, [], "nothing is buffered");
+	assert.equal(buffer.dropped, 0, "nothing buffered, nothing dropped");
+	assert.equal(buffer.eventCount, 300, "every line counted");
+	const tail = Array.from({ length: 15 }, (_, i) => `line ${i + 286}`);
+	assert.deepEqual(buffer.tailLines(), tail, "the tail is the last 15 recorded lines");
+	assert.deepEqual(buffer.drain(), [], "nothing waits");
+	assert.equal(buffer.eventCount, 300, "draining leaves the total alone");
+	assert.deepEqual(buffer.tailLines(), tail, "draining leaves the tail alone");
+
+	buffer.push("x", true);
+	buffer.push("y"); // the two modes stay consistent on one buffer: pending and kept are untouched by record()
+	assert.deepEqual(buffer.drain(), ["x", "y"], "a later pushed line waits as usual");
+	assert.equal(buffer.dropped, 0);
+	assert.equal(buffer.eventCount, 302);
+	assert.deepEqual(buffer.tailLines(), [...tail.slice(2), "x", "y"], "the tail takes them in order");
+});
+
 test("EventBuffer: pending lines are capped (drop-oldest) and every dropped line is counted", () => {
 	const buffer = new EventBuffer();
 	const overflow = 3;

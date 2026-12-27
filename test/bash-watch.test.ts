@@ -235,6 +235,19 @@ test("AC (a): untilExit, 24 lines, exit → the exit notice is the only notice; 
 	assert.equal(final.text, `[Monitor mon-1 — desc] Watch ended (exited cleanly) after 0s. Total events: 24. Last events:\n${seq(10, 24).join("\n")}\nFull output: ${logs.stdout} (stderr: ${logs.stderr})`);
 });
 
+test("#25: untilExit, 300 lines, exit → the exit notice carries lines 286–300 with Total events: 300 and no `dropped`: a quiet watch buffers nothing, so nothing overflows", { timeout: 20_000 }, async () => {
+	const h = start("for i in $(seq 1 300); do echo line $i; done", { quiet: resolveQuietPolicy({ untilExit: true }) });
+	const final = await waitFor(() => h.final(), "the exit notice");
+	await sleep(150); // past the debounce: a second notice would have come by now
+	assert.equal(final.reason, "exited cleanly");
+	assert.deepEqual(h.notices, [final], "the exit notice is the only notice");
+	assert.deepEqual(final.lines, seq(286, 300), "the tail: line 286 … line 300");
+	const logs = h.watch.logs;
+	assert.equal(final.text, `[Monitor mon-1 — desc] Watch ended (exited cleanly) after 0s. Total events: 300. Last events:\n${seq(286, 300).join("\n")}\nFull output: ${logs.stdout} (stderr: ${logs.stderr})`);
+	assert.ok(!final.text.includes("dropped"), `nothing dropped — not a count of lines the reader never saw: ${final.text}`);
+	assert.equal(readFileSync(logs.stdout, "utf8").split("\n").filter(Boolean).length, 300, "the log keeps every line");
+});
+
 test("AC (b): without untilExit, 24 lines and the exit within flushMs → no events notice; the exit notice carries lines 10–24 (the tracer bullet: a real job, the tail in the exit notice)", { timeout: 20_000 }, async () => {
 	const h = start("for i in $(seq 1 24); do echo line $i; done", { flushMs: 5_000 }); // the exit is within the debounce by a wide margin
 	const final = await waitFor(() => h.final(), "the exit notice");

@@ -23,13 +23,15 @@ function core(options: { flushMs: number; maxWaitMs?: number; untilExit?: boolea
 	return { watch, notices, events: () => notices.filter((n) => !n.isFinal && n.reason === undefined) };
 }
 
-test("AC (d) pure: untilExit — lines are buffered (for the final notice) but no events notice is ever scheduled; the final notice carries them", async () => {
+test("AC (d) pure: untilExit — a line is counted and joins the tail, never the buffer (pendingCount stays 0); no events notice is ever scheduled; the final notice carries the tail", async () => {
 	const { watch, notices, events } = core({ flushMs: 20, untilExit: true });
 	watch.push("a");
 	watch.push("b");
 	await sleep(120);
 	assert.deepEqual(events(), [], "no events notice while the watch is open");
-	assert.equal(watch.pendingCount, 2, "the lines wait for the final notice");
+	assert.equal(watch.pendingCount, 0, "nothing is buffered under untilExit (#25: the ring and the count only)");
+	assert.equal(watch.stats.eventCount, 2, "every line counted all the same");
+	assert.equal(watch.stats.dropped, 0, "nothing buffered, nothing dropped");
 	watch.push("c");
 	watch.finalize("exited cleanly");
 	assert.deepEqual(notices.map((n) => [n.isFinal, n.reason, n.lines]), [[true, "exited cleanly", ["a", "b", "c"]]], "one final notice with every line");
@@ -39,7 +41,7 @@ test("AC (d) pure: untilExit — lines are buffered (for the final notice) but n
 
 const seq = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `line ${from + i}`);
 
-test("AC (a) pure: 24 lines under untilExit → the final notice carries the last 15 (line 10 … line 24), in order, nothing dropped; and the tail holds for any length (MAX_PENDING + 50 lines → still the last 15, the overflows counted)", () => {
+test("AC (a) pure: 24 lines under untilExit → the final notice carries the last 15 (line 10 … line 24), in order, nothing dropped; and the tail holds for any length (MAX_PENDING + 50 lines → still the last 15: nothing is buffered, nothing overflowed)", () => {
 	const { watch, notices } = core({ flushMs: 20, untilExit: true });
 	for (let i = 1; i <= 24; i++) watch.push(`line ${i}`);
 	watch.finalize("exited cleanly");
@@ -50,7 +52,40 @@ test("AC (a) pure: 24 lines under untilExit → the final notice carries the las
 	long.watch.finalize("exited cleanly");
 	assert.deepEqual(long.notices[0].lines, seq(MAX_PENDING + 36, MAX_PENDING + 50), "the tail is the last 15 lines, whatever the length");
 	assert.equal(long.watch.stats.eventCount, MAX_PENDING + 50, "every line counted");
-	assert.equal(long.watch.stats.dropped, 50, "the pending buffer's overflows are still counted");
+	assert.equal(long.watch.pendingCount, 0, "a quiet watch buffers nothing, however long the output (#25)");
+	assert.equal(long.watch.stats.dropped, 0, "nothing was buffered, so nothing overflowed");
+});
+
+test("#25 pure: under untilExit every push leaves pendingCount at 0 and counts — eventCount === N and dropped 0 at each step, and an explicit flush() delivers nothing; under the default policy the same pushes fill the buffer under the 200-line cap (the oldest dropped, a kept line last)", () => {
+	const quiet = core({ flushMs: 20, untilExit: true });
+	for (let i = 1; i <= 300; i++) {
+		quiet.watch.push(`line ${i}`);
+		assert.equal(quiet.watch.pendingCount, 0, `after push ${i}: nothing is buffered under untilExit`);
+		assert.equal(quiet.watch.stats.eventCount, i, `after push ${i}: every line counted`);
+		assert.equal(quiet.watch.stats.dropped, 0, `after push ${i}: nothing dropped`);
+	}
+	quiet.watch.flush(); // even called by hand: nothing is pending, so nothing goes out
+	assert.equal(quiet.notices.length, 0, "no events notice, not even from an explicit flush");
+	quiet.watch.finalize("exited cleanly");
+	assert.deepEqual(quiet.notices.map((n) => [n.isFinal, n.lines]), [[true, seq(286, 300)]], "the final notice carries the tail: line 286 … line 300");
+
+	const { watch, notices } = core({ flushMs: 20 }); // the default policy; the timers cannot fire during a synchronous loop
+	for (let i = 1; i <= 300; i++) {
+		watch.push(`line ${i}`);
+		assert.equal(watch.stats.eventCount, i, `after push ${i}: counted`);
+	}
+	assert.equal(watch.pendingCount, MAX_PENDING, "the buffer holds the cap, not past it");
+	assert.equal(watch.stats.dropped, 100, "the oldest 100 lines went");
+	assert.equal(watch.events.pending[0], "line 101", "the oldest surviving line");
+	watch.push("::monitor-blocked:: Deploy to prod? [y/n]", true);
+	for (let i = 1; i <= 50; i++) watch.push(`after ${i}`);
+	assert.equal(watch.pendingCount, MAX_PENDING, "the cap holds");
+	assert.equal(watch.stats.dropped, 151, "each overflow evicts one line");
+	assert.ok(watch.events.pending.includes("::monitor-blocked:: Deploy to prod? [y/n]"), "a kept line is dropped last: it survives 51 overflows");
+	assert.equal(watch.events.pending[0], "line 152", "the ordinary lines before it went first");
+	assert.equal(notices.length, 0, "nothing delivered yet: the debounce has not elapsed");
+	watch.finalize("exited cleanly");
+	assert.deepEqual(notices.map((n) => [n.isFinal, n.lines]), [[true, Array.from({ length: 15 }, (_, i) => `after ${i + 36}`)]], "the default policy's final notice: the tail, unchanged");
 });
 
 test("AC (j) pure: fewer than 15 lines, none delivered before the end → the final notice carries them all, in order (as the drained buffer did); zero lines → none, which renders as `(no events)`", () => {
