@@ -3,7 +3,7 @@
  * rule — no pi, no Node I/O; its one host API is `setTimeout`, the same rule
  * as `./stall-timer.ts`; no delivery): pending lines with the drop-oldest
  * cap, the batching of events notices, the optional deadline and the single
- * final notice.
+ * final notice, whose lines are the last ones the watch saw, delivered or not.
  * The glue supplies `deliver` (format + send); bash watches get their lines
  * from `./bash-watch.ts`, ws watches from the glue's WebSocket handler.
  *
@@ -43,7 +43,7 @@ export interface WatchCoreOptions {
 	flushMs?: number;
 	/** Max-wait (default `MAX_WAIT_MS`): the notice goes out at the latest this long after the first pending line. */
 	maxWaitMs?: number;
-	/** Quiet policy: no `events` notices — the lines still fill the buffer for the final notice. */
+	/** Quiet policy: no `events` notices — the lines still reach the final notice (its tail, `./event-buffer.ts`). */
 	untilExit?: boolean;
 	/** Formats and sends a notice. */
 	deliver: (notice: Notice) => void;
@@ -145,7 +145,8 @@ export class WatchCore {
 		this.closed = true;
 		this.endReason = reason;
 		this.clearTimers();
-		const lines = this.events.drain();
+		const lines = this.events.tailLines(); // the tail, not the buffer: a line delivered as an event is repeated, a burst's head is in the log
+		this.events.drain(); // nothing waits once the notice went out
 		this.deliver({ watch: this, lines, isFinal: true, reason });
 		this.onEnded?.(this);
 	}

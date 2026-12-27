@@ -81,7 +81,8 @@ export function formatEventsNotice(watch: NoticeView, lines: string[]): string {
 
 /**
  * The one final notice of a watch: why it ended, how long it ran, the totals
- * and the lines still undelivered. Only the `deadline` reason adds a hint: for
+ * and the last lines the watch saw (its tail, `./event-buffer.ts`: delivered
+ * as events or not; at most `MAX_EVENTS_PER_NOTICE`, so no summary line). Only the `deadline` reason adds a hint: for
  * a command watch the job is still running and can be re-attached; a ws watch
  * has nothing behind it and must be re-armed.
  */
