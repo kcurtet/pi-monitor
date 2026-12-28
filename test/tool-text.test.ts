@@ -101,3 +101,21 @@ test("#16: the quiet-policy text shows the effective regex — /tick/ and /tick/
 	assert.match(readme, /`i`, `m`, `s`/, "README: the flags");
 	assert.doesNotMatch(readme, /no flags\)/, "README: the old \"case-sensitive, no flags\" is gone");
 });
+
+test("AC (k) README: the batching paragraph carries the whole contract sentence (events notices as today; the final notice additionally shows the last 15 event lines, delivered or not) and says under untilExit nothing is buffered, nothing is dropped; the untilExit bullet no longer says `last events`; the module map names the 15-line tail ring", () => {
+	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+	const line = (start: string): string => {
+		const found = readme.split("\n").find((l) => l.startsWith(start));
+		assert.ok(found, `README has a line starting ${JSON.stringify(start)}`);
+		return found!;
+	};
+	const batching = line("**Batching is a debounce with a max-wait**");
+	// The contract sentence whole, not two fragments of it; a leading capital is tolerated.
+	assert.match(batching, /[Ee]ach event line goes to the events notices as today \(batched; a notice shows its first 15 lines and summarises the rest; none under untilExit\); the final notice additionally shows the last 15 event lines the watch saw, delivered or not(?!\w)/, "the batching paragraph carries the contract sentence, verbatim");
+	assert.match(batching, /nothing is buffered, nothing is dropped/, "the parenthetical: under untilExit nothing is buffered, nothing is dropped");
+	assert.doesNotMatch(line("- **`untilExit: true`**"), /last events/, "the \"last events\" sentence moved from the untilExit bullet to the batching paragraph");
+	const buffer = line("src/event-buffer.ts");
+	assert.match(buffer, /15-line tail ring/, "the module map names the ring's home");
+	assert.match(buffer, /`record`/, "and the method that writes it");
+	assert.match(line("src/watch-core.ts"), /15-line tail ring/, "the core's line names the ring too");
+});
