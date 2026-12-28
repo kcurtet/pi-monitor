@@ -168,6 +168,7 @@ export class WatchCore {
 
 	/** Debounce: every new line re-arms the flush timer; the max-wait timer runs once per batch, from its first line. */
 	private scheduleFlush(): void {
+		// `untilExit` here is an invariant, not dead code: `push()` returns before scheduling under a quiet watch, but the blocked / stalled paths may still come here — a quiet watch never flushes.
 		if (this.closed || this.untilExit) return;
 		if (this.flushTimer) clearTimeout(this.flushTimer);
 		this.flushTimer = setTimeout(() => this.flush(), this.flushMs);

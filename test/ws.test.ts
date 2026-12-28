@@ -109,9 +109,13 @@ test("AC (g) quiet: a ws watch with untilExit — messages arrive, no events not
 	await sleep(400); // longer than the debounce (100 ms) and the max-wait (500 ms) is not due yet
 	assert.deepEqual(h.events(), [], `no events notice under untilExit: ${JSON.stringify(h.notices.map((n) => n.reason))}`);
 	assert.equal(h.rt.watches.size, 1, "the watch goes on");
+	const core = h.rt.watches.get(id)!.core;
+	assert.equal(core.pendingCount, 0, "nothing buffered under untilExit");
+	assert.deepEqual(core.stats, { eventCount: 2, dropped: 0 }, "counted, none dropped");
 	server.close();
 	const final = await waitFor(() => h.finals()[0], "the exit notice on close");
 	assert.equal(final.reason, "socket closed");
+	assert.deepEqual(final.lines, ["alpha", "beta"], "the exit notice carries the tail");
 	assert.equal(h.notices.length, 1, "exactly one notice: the exit (no events notice before it)");
 	assert.equal(h.rt.watches.size, 0, "the watch is forgotten");
 });
