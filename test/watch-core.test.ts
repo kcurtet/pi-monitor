@@ -56,7 +56,7 @@ test("AC (a) pure: 24 lines under untilExit → the final notice carries the las
 	assert.equal(long.watch.stats.dropped, 0, "nothing was buffered, so nothing overflowed");
 });
 
-test("#25 pure: under untilExit every push leaves pendingCount at 0 and counts — eventCount === N and dropped 0 at each step, and an explicit flush() delivers nothing; under the default policy the same pushes fill the buffer under the 200-line cap (the oldest dropped, a kept line last)", () => {
+test("#25 pure: under untilExit every push leaves pendingCount at 0 and counts — eventCount === N and dropped 0 at each step, and an explicit flush() delivers nothing; under the default policy the same pushes fill the buffer under the 200-line cap (the oldest dropped, a kept line last — even when it is the oldest pending line); nothing left pending after the final notice under either policy", () => {
 	const quiet = core({ flushMs: 20, untilExit: true });
 	for (let i = 1; i <= 300; i++) {
 		quiet.watch.push(`line ${i}`);
@@ -68,24 +68,29 @@ test("#25 pure: under untilExit every push leaves pendingCount at 0 and counts �
 	assert.equal(quiet.notices.length, 0, "no events notice, not even from an explicit flush");
 	quiet.watch.finalize("exited cleanly");
 	assert.deepEqual(quiet.notices.map((n) => [n.isFinal, n.lines]), [[true, seq(286, 300)]], "the final notice carries the tail: line 286 … line 300");
+	assert.equal(quiet.watch.pendingCount, 0, "nothing left pending after the final notice (under untilExit nothing ever was)");
 
 	const { watch, notices } = core({ flushMs: 20 }); // the default policy; the timers cannot fire during a synchronous loop
+	const marker = "::monitor-blocked:: Deploy to prod? [y/n]";
+	watch.push(marker, true); // first: the oldest pending line from the start, so a "victim = oldest" rule would evict it at the first overflow
 	for (let i = 1; i <= 300; i++) {
 		watch.push(`line ${i}`);
-		assert.equal(watch.stats.eventCount, i, `after push ${i}: counted`);
+		assert.equal(watch.stats.eventCount, i + 1, `after push ${i}: counted (the marker before it too)`);
 	}
 	assert.equal(watch.pendingCount, MAX_PENDING, "the buffer holds the cap, not past it");
-	assert.equal(watch.stats.dropped, 100, "the oldest 100 lines went");
-	assert.equal(watch.events.pending[0], "line 101", "the oldest surviving line");
-	watch.push("::monitor-blocked:: Deploy to prod? [y/n]", true);
+	assert.equal(watch.stats.dropped, 101, "each overflow evicts one line: the 101 overflows evicted line 1 … line 101");
+	assert.equal(watch.events.pending[0], marker, "a kept line is never the victim, not even as the oldest pending line: still first");
+	assert.equal(watch.events.pending[1], "line 102", "the oldest ordinary surviving line");
+	assert.ok(watch.events.pending.includes(marker), "the marker is still pending");
 	for (let i = 1; i <= 50; i++) watch.push(`after ${i}`);
 	assert.equal(watch.pendingCount, MAX_PENDING, "the cap holds");
-	assert.equal(watch.stats.dropped, 151, "each overflow evicts one line");
-	assert.ok(watch.events.pending.includes("::monitor-blocked:: Deploy to prod? [y/n]"), "a kept line is dropped last: it survives 51 overflows");
-	assert.equal(watch.events.pending[0], "line 152", "the ordinary lines before it went first");
+	assert.equal(watch.stats.dropped, 151, "each overflow evicts one line: 50 more, line 102 … line 151");
+	assert.equal(watch.events.pending[0], marker, "a kept line is dropped last: it survives 151 overflows as the oldest pending line");
+	assert.equal(watch.events.pending[1], "line 152", "the ordinary lines before the `after` ones went first");
 	assert.equal(notices.length, 0, "nothing delivered yet: the debounce has not elapsed");
 	watch.finalize("exited cleanly");
 	assert.deepEqual(notices.map((n) => [n.isFinal, n.lines]), [[true, Array.from({ length: 15 }, (_, i) => `after ${i + 36}`)]], "the default policy's final notice: the tail, unchanged");
+	assert.equal(watch.pendingCount, 0, "nothing left pending after the final notice: finalize drains the buffer");
 });
 
 test("AC (j) pure: fewer than 15 lines, none delivered before the end → the final notice carries them all, in order (as the drained buffer did); zero lines → none, which renders as `(no events)`", () => {

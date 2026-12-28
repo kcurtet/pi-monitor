@@ -168,6 +168,7 @@ export class WatchCore {
 
 	/** Debounce: every new line re-arms the flush timer; the max-wait timer runs once per batch, from its first line. */
 	private scheduleFlush(): void {
+		// `untilExit` here is the invariant itself, not dead code: under a quiet watch `push()` returns before scheduling, and this guard keeps "a quiet watch never flushes" true whatever schedules a flush later.
 		if (this.closed || this.untilExit) return;
 		if (this.flushTimer) clearTimeout(this.flushTimer);
 		this.flushTimer = setTimeout(() => this.flush(), this.flushMs);
