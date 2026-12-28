@@ -113,6 +113,8 @@ test("AC (k) README: the batching paragraph carries the whole contract sentence 
 	// The contract sentence whole, not two fragments of it; a leading capital is tolerated.
 	assert.match(batching, /[Ee]ach event line goes to the events notices as today \(batched; a notice shows its first 15 lines and summarises the rest; none under untilExit\); the final notice additionally shows the last 15 event lines the watch saw, delivered or not(?!\w)/, "the batching paragraph carries the contract sentence, verbatim");
 	assert.match(batching, /nothing is buffered, nothing is dropped/, "the parenthetical: under untilExit nothing is buffered, nothing is dropped");
+	assert.doesNotMatch(batching, /on every notice/, "the dropped count is not on every notice: blocked, stalled and small events notices carry none");
+	assert.match(batching, /a notice says so only when lines were dropped — the events notice in its summary line, the final one in its header/, "where the dropped count really appears (formatEventBody, formatFinalNotice)");
 	assert.doesNotMatch(line("- **`untilExit: true`**"), /last events/, "the \"last events\" sentence moved from the untilExit bullet to the batching paragraph");
 	const buffer = line("src/event-buffer.ts");
 	assert.match(buffer, /15-line tail ring/, "the module map names the ring's home");
