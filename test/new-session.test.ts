@@ -195,9 +195,8 @@ test("after /new the new session's runtime is live: a job started there reaches 
 	const { a, b, first } = await newSession(await loadGlue());
 	try {
 		const detached = b.messages.filter((sent) => sent.message.customType === "monitor-detached");
-		assert.equal(detached.length, 1, "session B's session_start reconciles and announces session A's job");
-		assert.equal(detached[0].triggerTurn, false, "without starting a turn");
-		assert.match(String(detached[0].message.content), /mon-1 before new/, "the job of session A is what it announces");
+		assert.equal(detached.length, 0, "session B is a new session: session A's job is not announced to it (NUT-186 — the notice goes to the session that started the job)");
+		assert.match((await b.call("monitor_list")).text, /^- mon-1 \[bash\] before new — running \d+s, watch ended\(detached\)$/m, "and it is listed all the same: the registry is one");
 
 		const started = await b.call("monitor", { command: "sleep 1", description: "after new" });
 		const id = started.details.taskId as string;

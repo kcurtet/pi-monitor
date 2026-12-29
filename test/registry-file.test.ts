@@ -184,7 +184,7 @@ test("detached-jobs notice: lists the jobs still running (elapsed, time to expir
 	const unknown = record("mon-3", { description: "orphan", state: "exited", exit: { code: null, signal: null }, endedAt: T0 + 9_000 });
 	const text = formatDetachedJobs([running], [ended, unknown], T0 + 12_000)!;
 	const lines = text.split("\n");
-	assert.equal(lines[0], "[pi-monitor] 1 job from an earlier pi session is still running, unwatched; 2 jobs ended since the last shutdown.");
+	assert.equal(lines[0], "[pi-monitor] 1 job from an earlier run of this session is still running, unwatched; 2 jobs ended since the last shutdown.");
 	assert.equal(lines[1], "Still running (not watched again — their logs keep growing):");
 	assert.equal(lines[2], "- mon-1 smoke — running 12s, expires in 59m 48s · monitor_attach({\"taskId\": \"mon-1\"}) to watch it again, monitor_stop to end it");
 	assert.equal(lines[3], "Ended since the last shutdown:");

@@ -188,18 +188,20 @@ const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ?
 
 /**
  * The informational `detached-jobs` notice of a session start (spec R3, D2):
- * the jobs still running from earlier pi sessions — unwatched, with the
- * `monitor_attach` hint — and the ones that ended since the last shutdown,
- * with their exit and where their logs are. undefined when there is nothing
- * to list (then no notice is sent). It triggers no turn: the glue appends it
- * to the session with `triggerTurn: false` (idle: at once, before the next
- * prompt; busy: at the end of the running turn — never steered into it).
- * Every job is listed whatever its directory; the line of one whose cwd is
- * not `sessionCwd` ends with its cwd suffix (`./paths.ts`).
+ * the session's **own** jobs (NUT-186) — the ones still running from an
+ * earlier run of this session (`/reload`, a restart, a resume), unwatched,
+ * with the `monitor_attach` hint, and the ones that ended since this
+ * session's own last shutdown, with their exit and where their logs are.
+ * undefined when there is nothing to list (then no notice is sent). It
+ * triggers no turn: the glue appends it to the session with `triggerTurn:
+ * false` (idle: at once, before the next prompt; busy: at the end of the
+ * running turn — never steered into it). Every job is listed whatever its
+ * directory; the line of one whose cwd is not `sessionCwd` ends with its cwd
+ * suffix (`./paths.ts`). A job another session started is never in here.
  */
 export function formatDetachedJobs(running: readonly DetachedJobView[], ended: readonly DetachedJobView[], now: number, sessionCwd?: string): string | undefined {
 	if (running.length === 0 && ended.length === 0) return undefined;
-	const out = [`[pi-monitor] ${plural(running.length, "job")} from an earlier pi session ${running.length === 1 ? "is" : "are"} still running, unwatched; ${plural(ended.length, "job")} ended since the last shutdown.`];
+	const out = [`[pi-monitor] ${plural(running.length, "job")} from an earlier run of this session ${running.length === 1 ? "is" : "are"} still running, unwatched; ${plural(ended.length, "job")} ended since the last shutdown.`];
 	if (running.length > 0) {
 		out.push("Still running (not watched again — their logs keep growing):");
 		for (const job of running) {

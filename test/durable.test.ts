@@ -8,7 +8,7 @@ import { groupAlive } from "../src/job.ts";
 import { logPaths } from "../src/paths.ts";
 import { parse, REGISTRY_FILE_NAME } from "../src/registry-file.ts";
 import type { MonitorRuntimeOptions } from "../src/runtime.ts";
-import { harness, sleep, teardown, waitFor, type Harness } from "./helpers.ts";
+import { harness as baseHarness, sleep, teardown, waitFor, type Harness } from "./helpers.ts";
 
 /**
  * Durable jobs (ticket #8, spec R3): the registry file beside the logs,
@@ -17,7 +17,15 @@ import { harness, sleep, teardown, waitFor, type Harness } from "./helpers.ts";
  * processes; two "sessions" are two runtimes over the same log directory.
  * The TTL timer is captured through the runtime's `setTimer` seam (no real
  * 60 s waits), the clock through `now`.
+ *
+ * Who is told at a session start is the owner (NUT-186): every runtime here
+ * belongs to one pi session (`SESS`), so `second(h)` is that session started
+ * again — a reload, a restart — and hears about its own jobs; a test about
+ * *another* pi session gives its second runtime `other`.
  */
+const SESS = "sess-reloaded";
+const other = { owner: () => ({ sessionId: "sess-other" }) };
+const harness = (overrides: Partial<MonitorRuntimeOptions> = {}): Harness => baseHarness({ owner: () => ({ sessionId: SESS }), ...overrides });
 after(teardown);
 
 const registryPath = (h: Harness) => join(h.dir, REGISTRY_FILE_NAME);
@@ -47,7 +55,7 @@ test("AC (a): shutdown + session_start (reload) — the job keeps running, its w
 
 	const h2 = second(h1);
 	const notice = h2.rt.reconcile()!;
-	assert.match(notice.text, /^\[pi-monitor\] 1 job from an earlier pi session is still running, unwatched; 0 jobs ended since the last shutdown\.\nStill running/);
+	assert.match(notice.text, /^\[pi-monitor\] 1 job from an earlier run of this session is still running, unwatched; 0 jobs ended since the last shutdown\.\nStill running/);
 	assert.match(notice.text, /- mon-1 smoke — running \d+s, expires in (23h 59m|24h 00m) · monitor_attach\(\{"taskId": "mon-1"\}\) to watch it again, monitor_stop to end it$/m);
 	assert.deepEqual(notice.details.running.map((job: { taskId: string }) => job.taskId), ["mon-1"]);
 	assert.equal(h2.rt.watches.size, 0, "a reconciled job is not re-watched");
@@ -183,7 +191,7 @@ test("AC (i): two pi sessions share the registry — one lists the other's runni
 	const h1 = harness();
 	h1.start("sleep 30", { description: "from one", persistent: true });
 	const pgid1 = h1.rt.jobs.get("mon-1")!.pgid;
-	const h2 = second(h1);
+	const h2 = second(h1, other);
 	h2.rt.reconcile();
 	// The listing ends with the note: it holds a running job this runtime has no handle for (session one's).
 	assert.match(h2.rt.list().text, /^- mon-1 \[bash\] from one — running \d+s, watch ended\(detached\)\nA job of another pi session [^\n]*checked when listed[^\n]*$/);
@@ -210,6 +218,7 @@ test("reconcile: the blocked marker is replayed from the last lines (a marker wi
 	await waitFor(() => (h1.rt.jobs.get("mon-1")!.blocked.blocked ? true : undefined), "the live flag");
 	h1.start("echo gone", { description: "ended in one", persistent: true }); // mon-2 ends before the shutdown
 	await waitFor(() => (h1.rt.jobs.get("mon-2")!.state === "exited" ? true : undefined), "mon-2's exit");
+	const h2 = second(h1);
 	h1.rt.shutdown();
 	// The record on disk says "not blocked" (what an older file, or a flag lowered after the last save, would hold):
 	// only the logs know — the replay must raise it.
@@ -217,9 +226,8 @@ test("reconcile: the blocked marker is replayed from the last lines (a marker wi
 	assert.equal(file.jobs.find((job) => job.id === "mon-1")!.blocked.blocked, true, "the raise was persisted as it happened (ruling: a fact of the job)");
 	file.jobs.find((job) => job.id === "mon-1")!.blocked = { blocked: false, question: undefined };
 	writeFileSync(registryPath(h1), JSON.stringify(file));
-	const h2 = second(h1);
 	const notice = h2.rt.reconcile()!;
-	assert.match(notice.text, /1 job from an earlier pi session is still running, unwatched; 0 jobs ended since the last shutdown\./, "mon-2 ended before the shutdown: not announced");
+	assert.match(notice.text, /1 job from an earlier run of this session is still running, unwatched; 0 jobs ended since the last shutdown\./, "mon-2 ended before the shutdown: not announced");
 	const job = h2.rt.jobs.get("mon-1")!;
 	assert.equal(job.blocked.blocked, true, "replayed at session start");
 	assert.equal(job.blocked.question, "Deploy?");
@@ -234,7 +242,7 @@ test("reconcile: the blocked marker is replayed from the last lines (a marker wi
 test("registry merge on save: a job another session added while this one ran is not overwritten by this session's next save", { timeout: 20_000 }, async () => {
 	const h1 = harness();
 	h1.start("sleep 30", { description: "one", persistent: true });
-	const h2 = second(h1);
+	const h2 = second(h1, other);
 	h2.start("sleep 30", { description: "two", persistent: true }); // saved to the shared file
 	h1.rt.attach({ taskId: "mon-1" }); // h1 touches its own record and saves
 	assert.deepEqual(readRegistry(h1)!.jobs.map((job) => job.id).sort(), ["mon-1", "mon-2"]);
@@ -249,7 +257,7 @@ test("a shut-down runtime is inert: the exit of a job that ends after the shutdo
 	await sleep(700);
 	assert.equal(readRegistry(h1)!.jobs[0].state, "running", "still running on disk: the dead runtime did not write after its shutdown");
 	const h2 = second(h1);
-	assert.match(h2.rt.reconcile()!.text, /1 job from an earlier pi session is still running|0 jobs from an earlier pi session.*1 job ended since the last shutdown/);
+	assert.match(h2.rt.reconcile()!.text, /1 job from an earlier run of this session is still running|0 jobs from an earlier run of this session.*1 job ended since the last shutdown/);
 	assert.equal(h2.rt.jobs.get("mon-1")!.state, "exited");
 });
 
@@ -319,7 +327,7 @@ test("AC (f) notice: a job killed(ttl) at the reconcile is announced under \"End
 	h1.rt.shutdown();
 	const h2 = second(h1, { now: () => Date.now() + 2 * 3_600_000 });
 	const notice = h2.rt.reconcile()!;
-	assert.match(notice.text, /^\[pi-monitor\] 0 jobs from an earlier pi session are still running, unwatched; 1 job ended since the last shutdown\.\nEnded since the last shutdown:\n- mon-1 desc — killed\(ttl\) after \d+s · logs: .*; monitor_attach\("mon-1"\) for its last lines$/);
+	assert.match(notice.text, /^\[pi-monitor\] 0 jobs from an earlier run of this session are still running, unwatched; 1 job ended since the last shutdown\.\nEnded since the last shutdown:\n- mon-1 desc — killed\(ttl\) after \d+s · logs: .*; monitor_attach\("mon-1"\) for its last lines$/);
 	assert.deepEqual(notice.details.running, []);
 	assert.equal(notice.details.ended[0].killReason, "ttl");
 	await waitFor(() => (h2.rt.jobs.get("mon-1")!.state === "killed" ? true : undefined), "killed");
@@ -334,7 +342,7 @@ test("attach on a job of another session replays the blocked marker from its log
 	const file = readRegistry(h1)!;
 	file.jobs[0].blocked = { blocked: false, question: undefined };
 	writeFileSync(registryPath(h1), JSON.stringify(file));
-	const h2 = second(h1);
+	const h2 = second(h1, other);
 	h2.rt.list(); // loaded through a refresh, no reconcile
 	assert.equal(h2.rt.jobs.get("mon-1")!.blocked.blocked, false);
 	const attach = h2.rt.attach({ taskId: "mon-1" });
