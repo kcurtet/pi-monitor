@@ -5,7 +5,7 @@
  * atomic replace, are `./registry-store.ts` (Node); this module only turns
  * data into data.
  *
- * Shape: `{ version: 1, lastShutdownAt, nextId, jobs: [...] }`, one entry
+ * Shape: `{ version: 1, lastShutdownAt, shutdowns, nextId, jobs: [...] }`, one entry
  * per job record. A record's `policy.notifyOn` is a `RegExp` in memory and
  * travels as its text (`notifyOnText`: the bare source, or `/source/flags`),
  * recompiled on load through the same grammar the tool parameter takes.
@@ -13,12 +13,13 @@
  * carries `updatedAt`; `merge` resolves an id present on both sides in favour
  * of the higher stamp — the last writer of a *record* wins, never the last
  * writer of the file, so a job another pi session added is never lost.
+ * `shutdowns` is per session (NUT-186): whose jobs a session start announces.
  *
  * Also here, pure: when a job's TTL is past, and which jobs pruning removes.
  */
 
 import { feedLine, notBlocked, type BlockedFlag } from "./blocked.ts";
-import type { JobRecord, WatchStatus } from "./jobs.ts";
+import type { JobOwner, JobRecord, WatchStatus } from "./jobs.ts";
 import { DEFAULT_TTL_MS, compileNotifyOn, notifyOnText } from "./policy.ts";
 
 export const REGISTRY_VERSION = 1;
@@ -29,15 +30,17 @@ export const PRUNE_AFTER_MS = 24 * 60 * 60_000;
 
 export interface RegistryFile {
 	version: typeof REGISTRY_VERSION;
-	/** When a runtime last shut down (watches detached, file saved); null until the first one. */
+	/** When a runtime last shut down (watches detached, file saved): the latest shutdown of any session; null until the first one. */
 	lastShutdownAt: number | null;
+	/** When each pi session last shut down, by session id (NUT-186): a session is told about its own jobs that ended since its own shutdown. Absent on a file from before the change = none recorded. */
+	shutdowns?: Record<string, number>;
 	/** The next `mon-N` number a session may hand out (a persisted machine-wide counter: ids are not reused while records exist). */
 	nextId: number;
 	jobs: JobRecord[];
 }
 
 export function emptyRegistry(): RegistryFile {
-	return { version: REGISTRY_VERSION, lastShutdownAt: null, nextId: 1, jobs: [] };
+	return { version: REGISTRY_VERSION, lastShutdownAt: null, shutdowns: {}, nextId: 1, jobs: [] };
 }
 
 /** What a job record looks like once serialised: the same, with `policy.notifyOn` as its text (`notifyOnText`). */
@@ -52,9 +55,18 @@ function toStored(job: JobRecord): StoredJob {
 }
 
 function toRecord(stored: StoredJob): JobRecord {
-	const { policy, ...rest } = stored;
+	const { policy, owner: storedOwner, ...rest } = stored;
 	const { notifyOn, ...quiet } = policy;
-	return { ...rest, policy: { ...quiet, notifyOn: compileOrNone(notifyOn) }, blocked: rest.blocked ?? notBlocked() };
+	const owner = ownerOrNone(storedOwner);
+	return { ...rest, policy: { ...quiet, notifyOn: compileOrNone(notifyOn) }, blocked: rest.blocked ?? notBlocked(), ...(owner ? { owner } : {}) }; // no `owner` key for a record without one: the in-memory shape of a file from before NUT-186
+}
+
+/** The stored owner as data: kept when it names a session (`sessionId` a non-empty string), its `paneId` only when it is a string; anything else reads as no owner (a record nobody is told about). */
+function ownerOrNone(value: unknown): JobOwner | undefined {
+	if (typeof value !== "object" || value === null) return undefined;
+	const owner = value as Record<string, unknown>;
+	if (typeof owner.sessionId !== "string" || owner.sessionId === "") return undefined;
+	return typeof owner.paneId === "string" ? { sessionId: owner.sessionId, paneId: owner.paneId } : { sessionId: owner.sessionId };
 }
 
 function compileOrNone(pattern: string | undefined): RegExp | undefined {
@@ -69,7 +81,7 @@ function compileOrNone(pattern: string | undefined): RegExp | undefined {
 /** The registry as JSON text (what the store writes atomically). */
 export function serialise(file: RegistryFile): string {
 	const { version, lastShutdownAt, nextId, jobs } = file;
-	return JSON.stringify({ version, lastShutdownAt, nextId, jobs: jobs.map(toStored) });
+	return JSON.stringify({ version, lastShutdownAt, shutdowns: file.shutdowns ?? {}, nextId, jobs: jobs.map(toStored) });
 }
 
 /**
@@ -92,9 +104,20 @@ export function parse(text: string): RegistryFile | undefined {
 	return {
 		version: REGISTRY_VERSION,
 		lastShutdownAt: typeof data.lastShutdownAt === "number" && Number.isFinite(data.lastShutdownAt) ? data.lastShutdownAt : null,
+		shutdowns: shutdownTimes(data.shutdowns),
 		nextId: typeof data.nextId === "number" && Number.isFinite(data.nextId) && data.nextId >= 1 ? Math.floor(data.nextId) : 1,
 		jobs,
 	};
+}
+
+/** The per-session shutdown times of a file: only the finite numbers survive (anything else — a missing key, a non-object, a bad entry — is no shutdown). */
+function shutdownTimes(value: unknown): Record<string, number> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
+	const times: Record<string, number> = {};
+	for (const [sessionId, at] of Object.entries(value as Record<string, unknown>)) {
+		if (typeof at === "number" && Number.isFinite(at)) times[sessionId] = at;
+	}
+	return times;
 }
 
 function isStoredJobLike(value: unknown): value is StoredJob {
@@ -147,9 +170,28 @@ export function merge(onDisk: RegistryFile, memory: RegistryFile): RegistryFile 
 	return {
 		version: REGISTRY_VERSION,
 		lastShutdownAt: Math.max(onDisk.lastShutdownAt ?? 0, memory.lastShutdownAt ?? 0) || null,
+		shutdowns: mergeShutdowns(onDisk, memory, merged),
 		nextId: Math.max(onDisk.nextId ?? 1, memory.nextId ?? 1),
 		jobs: [...merged.values()],
 	};
+}
+
+/**
+ * The per-session shutdown times of the merge (NUT-186): a session on both
+ * sides keeps its later shutdown, a session on one side is kept — and a
+ * session that owns no record of the merged registry is dropped: there is
+ * nothing left to announce to it, and the map stays as small as the registry.
+ */
+function mergeShutdowns(onDisk: RegistryFile, memory: RegistryFile, merged: Map<string, JobRecord>): Record<string, number> {
+	const owners = new Set([...merged.values()].flatMap((job) => (job.owner ? [job.owner.sessionId] : [])));
+	const times: Record<string, number> = {};
+	for (const side of [onDisk, memory]) {
+		for (const [sessionId, at] of Object.entries(side.shutdowns ?? {})) {
+			if (!owners.has(sessionId)) continue;
+			times[sessionId] = Math.max(times[sessionId] ?? 0, at);
+		}
+	}
+	return times;
 }
 
 /** When the job's TTL is over: `startedAt + ttlMs` (the default TTL for a record without one). */

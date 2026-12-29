@@ -6,7 +6,7 @@
  */
 
 import { questionText } from "./blocked.ts";
-import type { JobExit, JobKillReason, JobRecord, JobState, WatchStatus } from "./jobs.ts";
+import type { JobExit, JobKillReason, JobOwner, JobRecord, JobState, WatchStatus } from "./jobs.ts";
 import { MONITORS_TAIL_LINES } from "./notice.ts";
 import type { LogPaths } from "./paths.ts";
 import { cwdSuffix, abbreviateHome } from "./paths.ts";
@@ -77,21 +77,39 @@ export function formatWatchStatus(watch: WatchStatus): string {
 export type StallView = (job: JobRecord) => boolean;
 const neverStalled: StallView = () => false;
 
-/** One job line for `monitor_list` and `/monitors`; a blocked job says so with its question, a stalled one (per `stalled`) says so; a job whose cwd is not `sessionCwd` ends with ` · [dir]` (`./paths.ts`). */
-export function formatJobLine(job: JobRecord, now = Date.now(), stalled = false, sessionCwd?: string): string {
+/** The owner of a job as a listing names it (NUT-186): the herdr pane the session runs in when it is known, else its pi session id. */
+export function ownerLabel(owner: JobOwner): string {
+	return owner.paneId !== undefined ? `pane ${owner.paneId}` : `session ${owner.sessionId}`;
+}
+
+/**
+ * The suffix that names the owner of a job that is not `sessionId`'s:
+ * ` · [pane w1:p2]` / ` · [session <id>]` — the shape of the cwd suffix
+ * (`./paths.ts`). Nothing for the session's own job, for a record without an
+ * owner (from before NUT-186), or when no session id is given (a runtime that
+ * knows no session: the lines stay as they were).
+ */
+export function ownerSuffix(owner: JobOwner | undefined, sessionId: string | undefined, separator = " · "): string {
+	if (!owner || sessionId === undefined || owner.sessionId === sessionId) return "";
+	return `${separator}[${ownerLabel(owner)}]`;
+}
+
+/** One job line for `monitor_list` and `/monitors`; a blocked job says so with its question, a stalled one (per `stalled`) says so; a job whose cwd is not `sessionCwd` ends with ` · [dir]` (`./paths.ts`), and a job another session started with ` · [owner]` after it. */
+export function formatJobLine(job: JobRecord, now = Date.now(), stalled = false, sessionCwd?: string, sessionId?: string): string {
 	const blocked = job.blocked.blocked ? `, blocked: ${questionText(job.blocked.question)}` : "";
 	const stall = stalled ? ", stalled" : "";
-	return `- ${job.id} [bash] ${job.description} — ${formatJobState(job, now)}${blocked}${stall}, watch ${formatWatchStatus(job.watch)}${cwdSuffix(job.cwd, sessionCwd)}`;
+	return `- ${job.id} [bash] ${job.description} — ${formatJobState(job, now)}${blocked}${stall}, watch ${formatWatchStatus(job.watch)}${cwdSuffix(job.cwd, sessionCwd)}${ownerSuffix(job.owner, sessionId)}`;
 }
 
 /**
  * One job line for `/monitors` (the user's command): the `monitor_list` line
  * plus what the list leaves out — the events the job's watches delivered
  * (they outlive the watches) and the two log files — with the cwd suffix
- * (`sessionCwd` given) last, after the log paths.
+ * (`sessionCwd` given) last, after the log paths, and the owner suffix
+ * (`sessionId` given) after it.
  */
-export function formatJobMonitorsLine(job: JobRecord, eventsDelivered: number, now = Date.now(), stalled = false, sessionCwd?: string): string {
-	return `${formatJobLine(job, now, stalled)} · ${eventsDelivered} events · ${job.logs.stdout} · ${job.logs.stderr}${cwdSuffix(job.cwd, sessionCwd)}`;
+export function formatJobMonitorsLine(job: JobRecord, eventsDelivered: number, now = Date.now(), stalled = false, sessionCwd?: string, sessionId?: string): string {
+	return `${formatJobLine(job, now, stalled)} · ${eventsDelivered} events · ${job.logs.stdout} · ${job.logs.stderr}${cwdSuffix(job.cwd, sessionCwd)}${ownerSuffix(job.owner, sessionId)}`;
 }
 
 /** What `/monitors <id>` needs of a job. */
@@ -129,13 +147,13 @@ export function formatMonitorsLine(watch: WatchCore, now = Date.now()): string {
 	return `${watch.id} [${watch.kind}] ${watch.description} — ${watch.events.eventCount} events, ${Math.round((now - watch.startedAt) / 1000)}s`;
 }
 
-/** The `monitor_list` text: the bullet list (each job of another directory than `sessionCwd` ending with its cwd suffix), or the no-monitors message. */
-export function formatMonitorList(jobs: JobRecord[], wsWatches: WatchCore[], now = Date.now(), isStalled: StallView = neverStalled, sessionCwd?: string): string {
+/** The `monitor_list` text: the bullet list (each job of another directory than `sessionCwd` ending with its cwd suffix, each job of another session than `sessionId` with its owner suffix), or the no-monitors message. */
+export function formatMonitorList(jobs: JobRecord[], wsWatches: WatchCore[], now = Date.now(), isStalled: StallView = neverStalled, sessionCwd?: string, sessionId?: string): string {
 	if (jobs.length === 0 && wsWatches.length === 0) return NO_MONITORS_TEXT;
-	return [...jobs.map((job) => formatJobLine(job, now, isStalled(job), sessionCwd)), ...wsWatches.map((w) => formatWsLine(w, now))].join("\n");
+	return [...jobs.map((job) => formatJobLine(job, now, isStalled(job), sessionCwd, sessionId)), ...wsWatches.map((w) => formatWsLine(w, now))].join("\n");
 }
 
-/** The `details` payload of `monitor_list`; `stalled` per job comes from `isStalled` (the active watch's flag). */
+/** The `details` payload of `monitor_list`; `stalled` per job comes from `isStalled` (the active watch's flag), `owner` is the session that started the job (absent on a record without one). */
 export function monitorListDetails(jobs: JobRecord[], wsWatches: WatchCore[], now = Date.now(), isStalled: StallView = neverStalled) {
 	return {
 		jobs: jobs.map((job) => ({
@@ -147,6 +165,7 @@ export function monitorListDetails(jobs: JobRecord[], wsWatches: WatchCore[], no
 			pgid: job.pgid,
 			exit: job.exit ?? null,
 			...(job.killReason ? { killReason: job.killReason } : {}),
+			...(job.owner ? { owner: job.owner } : {}),
 			secondsRunning: job.state === "running" ? seconds(now - job.startedAt) : seconds((job.endedAt ?? now) - job.startedAt),
 			watch: formatWatchStatus(job.watch),
 			blocked: job.blocked.blocked,

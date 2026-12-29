@@ -44,6 +44,7 @@ test("AC (a) pure: serialise → parse round-trips the registry — the RegExp p
 	const file: RegistryFile = {
 		version: REGISTRY_VERSION,
 		lastShutdownAt: T0 + 5_000,
+		shutdowns: {},
 		nextId: 3,
 		jobs: [
 			record("mon-1", { policy: resolveWatchPolicy({ notifyOn: "^ERR", persistent: true, stallMs: 2000 }), blocked: { blocked: true, question: "Q?" } }),
@@ -133,6 +134,37 @@ test("AC (i) pure: merge by id — the record with the higher updatedAt wins; a 
 	assert.equal(tie.jobs[0].description, "memory");
 });
 
+test("NUT-186: shutdown times are per session — a file without `shutdowns` (from before the change) reads as none; a non-object or non-numeric entry is dropped; merge keeps each session's later shutdown from either side, drops a session that owns no record (nothing is left to announce to it), and `lastShutdownAt` stays the latest shutdown of any session", () => {
+	assert.deepEqual(parse(JSON.stringify({ version: 1, lastShutdownAt: T0, nextId: 1, jobs: [] }))!.shutdowns, {}, "no `shutdowns` key: none");
+	assert.deepEqual(parse(JSON.stringify({ version: 1, lastShutdownAt: null, nextId: 1, shutdowns: "nope", jobs: [] }))!.shutdowns, {}, "not an object: none");
+	assert.deepEqual(parse(JSON.stringify({ version: 1, lastShutdownAt: null, nextId: 1, shutdowns: { a: T0, b: "yesterday", c: null, d: T0 + 5 }, jobs: [] }))!.shutdowns, { a: T0, d: T0 + 5 }, "only the finite numbers");
+	const onDisk = { ...empty(), lastShutdownAt: T0 + 100, shutdowns: { "sess-a": T0 + 100, "sess-gone": T0 + 50 }, jobs: [record("mon-1", { owner: { sessionId: "sess-a" } }), record("mon-3", { owner: { sessionId: "sess-c" } })] };
+	const memory = { ...empty(), lastShutdownAt: T0 + 80, shutdowns: { "sess-a": T0 + 80, "sess-b": T0 + 30 }, jobs: [record("mon-2", { owner: { sessionId: "sess-b" } })] };
+	const merged = merge(onDisk, memory);
+	assert.deepEqual(merged.shutdowns, { "sess-a": T0 + 100, "sess-b": T0 + 30 }, "a: the later of its two shutdowns (the disk's); b: memory's; sess-gone: owns no record, dropped; c: never shut down, nothing written");
+	assert.equal(merged.lastShutdownAt, T0 + 100, "the latest shutdown of any session, as before");
+	const back = parse(serialise(merged))!;
+	assert.deepEqual(back.shutdowns, { "sess-a": T0 + 100, "sess-b": T0 + 30 }, "and it survives the round trip");
+});
+
+test("NUT-186: a record's `owner` travels through the file — { sessionId, paneId } as written, absent when the record has none (a file from before the change); an owner that is not an object with a string sessionId is dropped on load, a non-string paneId with it", () => {
+	const withPane = record("mon-1", { owner: { sessionId: "sess-a", paneId: "w1:p1" } });
+	const bare = record("mon-2", { owner: { sessionId: "sess-b" } });
+	const none = record("mon-3");
+	const back = parse(serialise({ ...empty(), jobs: [withPane, bare, none] }))!;
+	assert.deepEqual(back.jobs[0].owner, { sessionId: "sess-a", paneId: "w1:p1" }, "the key and the label both survive the round trip");
+	assert.deepEqual(back.jobs[1].owner, { sessionId: "sess-b" }, "a session outside herdr has no pane");
+	assert.equal("owner" in back.jobs[2], false, "no owner field is invented for a record without one");
+	const text = JSON.stringify({ version: 1, lastShutdownAt: null, nextId: 4, jobs: [
+		{ ...record("mon-1"), owner: "sess-a" },
+		{ ...record("mon-2"), owner: {} },
+		{ ...record("mon-3"), owner: { sessionId: "sess-c", paneId: 7 } },
+		{ ...record("mon-4"), owner: { sessionId: "" } },
+	] });
+	const damaged = parse(text)!;
+	assert.deepEqual(damaged.jobs.map((job) => job.owner), [undefined, undefined, { sessionId: "sess-c" }, undefined], "a malformed owner reads as none; a malformed paneId is dropped, its sessionId kept");
+});
+
 test("AC (f) pure: expiresAt is startedAt + ttlMs (the default 24 h when a record has none); isPastTtl at the expiry instant; prunable = terminal and ended more than 24 h ago", () => {
 	const job = record("mon-1", { ttlMs: 60_000 });
 	assert.equal(expiresAt(job), T0 + 60_000);
@@ -152,7 +184,7 @@ test("detached-jobs notice: lists the jobs still running (elapsed, time to expir
 	const unknown = record("mon-3", { description: "orphan", state: "exited", exit: { code: null, signal: null }, endedAt: T0 + 9_000 });
 	const text = formatDetachedJobs([running], [ended, unknown], T0 + 12_000)!;
 	const lines = text.split("\n");
-	assert.equal(lines[0], "[pi-monitor] 1 job from an earlier pi session is still running, unwatched; 2 jobs ended since the last shutdown.");
+	assert.equal(lines[0], "[pi-monitor] 1 job from an earlier run of this session is still running, unwatched; 2 jobs ended since the last shutdown.");
 	assert.equal(lines[1], "Still running (not watched again — their logs keep growing):");
 	assert.equal(lines[2], "- mon-1 smoke — running 12s, expires in 59m 48s · monitor_attach({\"taskId\": \"mon-1\"}) to watch it again, monitor_stop to end it");
 	assert.equal(lines[3], "Ended since the last shutdown:");

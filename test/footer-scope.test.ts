@@ -142,10 +142,10 @@ test("AC (d): jobs only in B, none touched → A's footer is `monitor 1 running 
 	await waitGone(a, "mon-1");
 	assert.equal(footerLine(a)!.text, "monitor 0 running · mon-1 b one killed");
 
-	// A fresh session in A: nothing runs anywhere and nothing of its own ended since it started → no line (the two ended jobs of B
-	// are the registry's business: reconcile lists them in its notice, the footer does not).
-	const next = peer(a, A);
-	assert.match(next.rt.reconcile()!.text, /0 jobs from an earlier pi session are still running, unwatched; 2 jobs ended since the last shutdown\./);
+	// A fresh session in A, told its id: it owns nothing — the ended jobs stay the registry's business (listed by all, in the footer of
+// no session but the one that touched them, announced only to their owner — NUT-186) — so no line, and no notice.
+	const next = peer(a, A, { owner: () => ({ sessionId: "sess-fresh" }) });
+	assert.equal(next.rt.reconcile(), undefined, "a fresh session owns nothing: it is told nothing");
 	assert.deepEqual(next.rt.footerJobs(), { jobs: [], elsewhere: 0 });
 	assert.equal(footerLine(next), undefined, "the status is cleared as today");
 });
@@ -162,17 +162,20 @@ test("a record with no cwd (a file `isStoredJobLike` accepts) is shown in full, 
 	assert.equal(footerLine(a)!.text, "monitor 1 running · mon-7 legacy 5s");
 });
 
-test("TTL-killed here: a job of B whose TTL expired is killed by A's reconcile → touched → its `killed` outcome is in A's footer in full", { timeout: 20_000 }, async () => {
-	const b = session(B);
+test("TTL-killed here: a job of B whose TTL expired is killed by A's reconcile → touched → its `killed` outcome is in A's footer in full; the kill is announced to B's next start only (its owner), never to A", { timeout: 20_000 }, async () => {
+	const b = session(B, { owner: () => ({ sessionId: "sess-b" }) });
 	b.start("sleep 30", { persistent: true, ttl_ms: 60_000, description: "ttl" }); // mon-1
 	b.rt.shutdown(); // the TTL timer went with B's runtime: the next session's reconcile applies it
-	const a = peer(b, A, { now: () => Date.now() + 2 * 3_600_000 }); // two hours later
-	assert.match(a.rt.reconcile()!.text, /- mon-1 ttl — killed\(ttl\) after 7200s/m, "killed at the reconcile");
+	const later = { now: () => Date.now() + 2 * 3_600_000 }; // two hours later
+	const a = peer(b, A, { ...later, owner: () => ({ sessionId: "sess-a" }) });
+	assert.equal(a.rt.reconcile(), undefined, "A is told nothing: the job is B's (killed all the same — the TTL is the registry's business)");
+	assert.equal(a.rt.jobs.get("mon-1")!.state, "killed", "killed at the reconcile");
 	await waitGone(a, "mon-1");
 	const source = a.rt.footerJobs();
 	assert.deepEqual(source.jobs.map((job) => [job.id, job.state]), [["mon-1", "killed"]]);
 	assert.equal(source.elsewhere, 0);
 	assert.equal(footerLine(a)!.text, "monitor 0 running · mon-1 ttl killed");
+	assert.match(peer(b, B, { ...later, owner: () => ({ sessionId: "sess-b" }) }).rt.reconcile()!.text, /- mon-1 ttl — killed\(ttl\) after 7200s/, "B, started again, hears how its job ended");
 });
 
 test("started here is shown in full whatever directory the record says (the recorded cwd and the session's cwd are the same in pi; this pins the start as a touch of its own)", { timeout: 20_000 }, async () => {

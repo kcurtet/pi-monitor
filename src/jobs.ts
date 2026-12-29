@@ -31,6 +31,17 @@ export interface JobExit {
 	signal: string | null;
 }
 
+/**
+ * Who started a job (NUT-186): the pi session (`ctx.sessionManager.getSessionId()`)
+ * — the key: only that session is told about the job at a session start.
+ * `paneId` is the herdr pane the session ran in (`HERDR_PANE_ID`), a label for
+ * the listings: a pane id is reused after a herdr restart, so it is never a key.
+ */
+export interface JobOwner {
+	sessionId: string;
+	paneId?: string;
+}
+
 /** The watch on a job: attached, or ended (deadline / exit / stopped / detached). */
 export type WatchStatus = { status: "attached" } | { status: "ended"; reason: string };
 
@@ -58,6 +69,8 @@ export interface JobRecord {
 	/** Raised by a `::monitor-blocked::` line, lowered by any later one; never up once the job ended. */
 	blocked: BlockedFlag;
 	watch: WatchStatus;
+	/** The pi session that started the job; absent on a record from before NUT-186 (listed, never announced). */
+	owner?: JobOwner;
 }
 
 /** The reason a watch ended, as the job record keeps it (`exited …` notices → `exit`). */

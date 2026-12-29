@@ -25,13 +25,13 @@ import { groupAlive } from "./job.ts";
 import { createBashWatch, STDERR_TAG, watchBashJob, type BashWatch } from "./bash-watch.ts";
 import { feedLine, notBlocked } from "./blocked.ts";
 import { formatFooter, type FooterJob, type FooterSource } from "./footer.ts";
-import { JobRegistry, UNKNOWN_EXIT, watchEndReason, type JobExit, type JobKillReason, type JobRecord, type JobState } from "./jobs.ts";
+import { JobRegistry, UNKNOWN_EXIT, watchEndReason, type JobExit, type JobKillReason, type JobOwner, type JobRecord, type JobState } from "./jobs.ts";
 import { formatDetachedJobs, formatJobEnded, lastLines, tailLines } from "./notice.ts";
 import { cwdSuffix, logDirectory, type LogPaths } from "./paths.ts";
 import { DEFAULT_TTL_MS, InvalidNotifyOn, isEventLine, notifyOnText, resolveTtlMs, resolveWatchPolicy, type PolicyDefaults, type PolicyRefusal, type RefusalResult, type TtlParams, type WatchPolicy, type WatchPolicyParams } from "./policy.ts";
 import { detachedWatch, emptyRegistry, isPastTtl, merge, prunable, replayBlocked, replayLines, type RegistryFile } from "./registry-file.ts";
 import { createRegistryStore, type RegistryStore } from "./registry-store.ts";
-import { formatJobState, formatJobMonitorsLine, formatJobTail, formatMonitorList, formatWsLine, monitorListDetails, WatchRegistry } from "./registry.ts";
+import { formatJobState, formatJobMonitorsLine, formatJobTail, formatMonitorList, formatWsLine, monitorListDetails, ownerSuffix, WatchRegistry } from "./registry.ts";
 import { formatAttachResult, formatInvalidNotifyOn, formatStarted, formatStopped, MONITOR_LIST_NOTE } from "./results.ts";
 import { readLastLines } from "./tail.ts";
 import { createTaskIdAssigner } from "./task-id.ts";
@@ -54,6 +54,17 @@ export interface MonitorRuntimeOptions {
 	 * a test pins it without touching the process.
 	 */
 	sessionCwd?: () => string;
+	/**
+	 * Who starts a job here (NUT-186): the pi session this runtime belongs to
+	 * — `ctx.sessionManager.getSessionId()`, which the glue learns at
+	 * `session_start`, hence a function — and, as a label, the herdr pane it
+	 * runs in. Every job started here records it, and the `detached-jobs`
+	 * notice of a session start lists this session's jobs only. Undefined
+	 * until the glue knows it, or when none is given (a test, a job started
+	 * before `session_start`): a job started then has no owner and is never
+	 * announced.
+	 */
+	owner?: () => JobOwner | undefined;
 	now?: () => number;
 	pollMs?: number;
 	/** Events debounce (default 2 s). */
@@ -118,8 +129,10 @@ export class MonitorRuntime {
 	private readonly touched = new Set<string>();
 	private readonly store: RegistryStore;
 	private readonly setTimer: NonNullable<MonitorRuntimeOptions["setTimer"]>;
-	/** When this runtime last shut down (saved in the registry); null until then. */
+	/** When this runtime last shut down (saved in the registry); null until then. Informational only since NUT-186 — the file's `lastShutdownAt`, the latest shutdown of any session, is kept for the file's shape and for older files; what a session start compares its jobs' ends with is the per-session `shutdowns`. */
 	private lastShutdownAt: number | null = null;
+	/** When each pi session last shut down, by session id, as the registry knows them (this one's own written at `shutdown()`); what a session start compares its jobs' ends with. */
+	private shutdowns: Record<string, number> = {};
 	/** The next `mon-N` number: seeded from the registry file, so ids are not reused across sessions. */
 	private counter = 0;
 	/** False once `shutdown()` ran: a shut-down runtime records and saves nothing (the next session's reconcile does). */
@@ -154,9 +167,25 @@ export class MonitorRuntime {
 		return this.options.sessionCwd?.() ?? process.cwd();
 	}
 
-	/** A job's id as a result names it: `mon-2 [~/dev/b]` when the job's cwd is not the session's, the bare id otherwise. */
+	/** The pi session behind this runtime, as the glue knows it now: the owner of every job started here. */
+	private get owner(): JobOwner | undefined {
+		return this.options.owner?.();
+	}
+
+	/** Whether a job is this session's own: started by the pi session this runtime belongs to (a record without an owner is nobody's). */
+	private owns(job: JobRecord): boolean {
+		const owner = this.owner;
+		return owner !== undefined && job.owner?.sessionId === owner.sessionId;
+	}
+
+	/** A job's id as a result names it: `mon-2 [~/dev/b] [session x]` when the job is not the session's — another directory, another session's — the bare id otherwise. */
 	private named(job: JobRecord): string {
-		return `${job.id}${cwdSuffix(job.cwd, this.sessionCwd, " ")}`;
+		return `${job.id}${cwdSuffix(job.cwd, this.sessionCwd, " ")}${ownerSuffix(job.owner, this.sessionId, " ")}`;
+	}
+
+	/** This runtime's pi session id, when the glue gave it one: what the listings compare a job's owner with. */
+	private get sessionId(): string | undefined {
+		return this.owner?.sessionId;
 	}
 
 	/** `monitor`: start a job (or a ws watch) and its watch. */
@@ -213,7 +242,7 @@ export class MonitorRuntime {
 		if (job.state !== "running" || !groupAlive(job.pgid)) {
 			if (job.state === "running") this.recordGone(job); // the record said running, the process is not: it ended while nobody watched
 			const tails = { stdout: lastLines(readLastLines(job.logs.stdout)), stderr: lastLines(readLastLines(job.logs.stderr)) };
-			return { text: formatJobEnded(job, tails, this.now, this.sessionCwd), details: { taskId, attached: false, blocked: false, stalled: false, state: job.state, exit: job.exit ?? null } };
+			return { text: formatJobEnded(job, tails, this.now, this.sessionCwd, this.sessionId), details: { taskId, attached: false, blocked: false, stalled: false, state: job.state, exit: job.exit ?? null } };
 		}
 		const handle = this.handles.get(taskId) ?? this.observe(job);
 		if (this.observed.has(taskId)) this.replayBlockedFlag(job); // a job of another session: its flag is read from its logs (the record's may be stale)
@@ -243,7 +272,7 @@ export class MonitorRuntime {
 		this.persist();
 		const blocked = job.blocked.blocked ? job.blocked.question : undefined;
 		return {
-			text: formatAttachResult({ id: taskId, description: job.description, policy, runningMs: this.now - job.startedAt, blocked, cwd: job.cwd }, this.sessionCwd),
+			text: formatAttachResult({ id: taskId, description: job.description, policy, runningMs: this.now - job.startedAt, blocked, cwd: job.cwd, owner: job.owner }, this.sessionCwd, this.sessionId),
 			details: { taskId, attached: true, blocked: blocked !== undefined, stalled: this.isStalled(job), ...(blocked !== undefined ? { question: blocked } : {}), policyRestored: restore, timeoutMs: policy.timeoutMs, persistent: policy.persistent, untilExit: policy.untilExit, stallMs: policy.stallMs, ...(policy.notifyOn ? { notifyOn: notifyOnText(policy.notifyOn) } : {}) },
 		};
 	}
@@ -293,7 +322,7 @@ export class MonitorRuntime {
 				return { text: `${this.named(job)} (${job.description}) already ended (${formatJobState(job, this.now)}); nothing to stop.`, details: { stopped: [] } };
 			}
 			this.stopJob(job, "stopped");
-			return { text: formatStopped({ id: taskId, description: job.description, kind: "job", cwd: job.cwd }, this.sessionCwd), details: { stopped: [taskId] } };
+			return { text: formatStopped({ id: taskId, description: job.description, kind: "job", cwd: job.cwd, owner: job.owner }, this.sessionCwd, this.sessionId), details: { stopped: [taskId] } };
 		}
 		const watch = this.watches.get(taskId);
 		if (watch) {
@@ -303,13 +332,13 @@ export class MonitorRuntime {
 		return { text: `No running monitor with taskId ${taskId}. Use monitor_list to see running watches.`, details: { stopped: [] } };
 	}
 
-	/** `monitor_list` and `/monitors`: jobs running first with their watch status, then the ws watches. The text ends with `MONITOR_LIST_NOTE` when the listing checked a job this runtime holds no handle for. */
+	/** `monitor_list` and `/monitors`: jobs running first with their watch status, then the ws watches — every session's jobs (one registry), a job another session started named with its owner. The text ends with `MONITOR_LIST_NOTE` when the listing checked a job this runtime holds no handle for. */
 	list(): OpResult<ReturnType<typeof monitorListDetails>> {
 		this.refresh();
 		const checked = this.checkLiveness();
 		const { jobs, ws } = this.overview();
 		const now = this.now;
-		const text = formatMonitorList(jobs, ws, now, this.isStalled, this.sessionCwd);
+		const text = formatMonitorList(jobs, ws, now, this.isStalled, this.sessionCwd, this.sessionId);
 		return { text: checked > 0 ? `${text}\n${MONITOR_LIST_NOTE}` : text, details: monitorListDetails(jobs, ws, now, this.isStalled) };
 	}
 
@@ -319,7 +348,7 @@ export class MonitorRuntime {
 		this.checkLiveness();
 		const { jobs, ws } = this.overview();
 		const now = this.now;
-		return [...jobs.map((job) => formatJobMonitorsLine(job, this.eventsDelivered(job.id), now, this.isStalled(job), this.sessionCwd)), ...ws.map((w) => formatWsLine(w, now))];
+		return [...jobs.map((job) => formatJobMonitorsLine(job, this.eventsDelivered(job.id), now, this.isStalled(job), this.sessionCwd, this.sessionId)), ...ws.map((w) => formatWsLine(w, now))];
 	}
 
 	/** `/monitors <id>`: the job's last log lines; an unknown id and a ws watch are answers, not throws. */
@@ -389,7 +418,8 @@ export class MonitorRuntime {
 	 * its own session and process group and outlives pi; the next
 	 * `session_start` reconciles it (spec R3). The TTL timers go with the
 	 * runtime: a job past its TTL is killed at that reconcile. The shutdown
-	 * time is recorded in the registry.
+	 * time is recorded in the registry — under this session's id (NUT-186):
+	 * what its next start compares its jobs' ends with.
 	 */
 	shutdown(): void {
 		if (this.shutDown) return;
@@ -404,6 +434,7 @@ export class MonitorRuntime {
 		this.handles.clear();
 		this.watches.clear();
 		this.lastShutdownAt = this.now;
+		if (this.sessionId !== undefined) this.shutdowns[this.sessionId] = this.lastShutdownAt;
 		this.writeRegistry();
 	}
 
@@ -415,15 +446,19 @@ export class MonitorRuntime {
 	 * logs kept; blocked marker replayed from its last lines; past its TTL →
 	 * killed and `killed(ttl)` — prune the terminal jobs older than 24 h
 	 * (with their logs), save, and return the informational `detached-jobs`
-	 * notice: the jobs still running and the ones that ended since the last
-	 * shutdown, or undefined when there is nothing to list. Nothing is
-	 * watched again (spec D2): the notice carries the `monitor_attach` hint.
+	 * notice: **this session's own jobs** (NUT-186, `owner`) — the ones still
+	 * running and the ones that ended since this session's own last shutdown —
+	 * or undefined when there is nothing to list. A job another session
+	 * started, or one from before owners were recorded, is reconciled like any
+	 * other but announced to nobody here. Nothing is watched again (spec D2):
+	 * the notice carries the `monitor_attach` hint.
 	 */
 	reconcile(): OpResult<{ reason: "detached-jobs"; running: DetachedJob[]; ended: DetachedJob[] }> | undefined {
 		const now = this.now;
 		const disk = this.store.load(); // corrupt → undefined (kept aside): an empty registry, no crash
 		const merged = merge(disk ?? emptyRegistry(), this.file());
 		this.lastShutdownAt = merged.lastShutdownAt;
+		this.shutdowns = merged.shutdowns ?? {};
 		this.counter = Math.max(this.counter, merged.nextId - 1);
 		// A loaded `attached` watch belongs to a runtime that is gone: it reads `detached` from here on. The stamp is
 		// left alone on purpose — a live session watching that job keeps its own view (a tie in the merge favours memory).
@@ -444,8 +479,11 @@ export class MonitorRuntime {
 		this.store.save(this.file()); // the merged truth, pruned: merging again would bring the pruned records back from disk
 		this.options.onJobsChanged?.();
 		const all = this.jobs.list();
-		const running = all.filter((job) => job.state === "running");
-		const ended = all.filter((job) => job.state !== "running" && (job.endedAt ?? 0) >= (this.lastShutdownAt ?? 0));
+		const mine = all.filter((job) => this.owns(job));
+		const running = mine.filter((job) => job.state === "running");
+		// This session's own last shutdown; none recorded (a first start, or pi crashed: no session_shutdown) → every ended job of its own the registry still lists.
+		const since = (this.sessionId !== undefined ? this.shutdowns[this.sessionId] : undefined) ?? 0;
+		const ended = mine.filter((job) => job.state !== "running" && (job.endedAt ?? 0) >= since);
 		const text = formatDetachedJobs(running, ended, now, this.sessionCwd);
 		if (text === undefined) return undefined;
 		const view = (job: JobRecord) => ({ taskId: job.id, description: job.description, state: job.state, pid: job.pid, pgid: job.pgid, exit: job.exit ?? null, ...(job.killReason ? { killReason: job.killReason } : {}), ttlMs: job.ttlMs, expiresAt: expiresAtMs(job), startedAt: job.startedAt, endedAt: job.endedAt ?? null, logs: job.logs });
@@ -476,6 +514,7 @@ export class MonitorRuntime {
 		if (watch.pgid > 0) {
 			// A job that could not be spawned has no record: nothing runs, nothing to attach to.
 			const handle = watch.job;
+			const owner = this.owner;
 			this.handles.set(id, handle);
 			this.touched.add(id); // started here: this session's footer shows it, whatever directory it is recorded in
 			this.jobs.add({
@@ -495,6 +534,7 @@ export class MonitorRuntime {
 				updatedAt: this.now,
 				blocked: notBlocked(),
 				watch: { status: "attached" },
+				...(owner ? { owner } : {}), // who started it: the session whose next start is told about it
 			});
 			this.persist();
 			// The blocked flag is the job's: every line of the job reaches it, watch or not.
@@ -704,7 +744,7 @@ export class MonitorRuntime {
 
 	/** The in-memory registry as the file sees it. */
 	private file(): RegistryFile {
-		return { version: 1, lastShutdownAt: this.lastShutdownAt, nextId: this.counter + 1, jobs: this.jobs.list() };
+		return { version: 1, lastShutdownAt: this.lastShutdownAt, shutdowns: this.shutdowns, nextId: this.counter + 1, jobs: this.jobs.list() };
 	}
 
 	/** Saves the registry (a live runtime only), merged record by record with what is on disk: another session's jobs and newer records survive this save. */
@@ -725,6 +765,7 @@ export class MonitorRuntime {
 		if (!disk) return;
 		const merged = merge(disk, this.file());
 		this.lastShutdownAt = merged.lastShutdownAt;
+		this.shutdowns = merged.shutdowns ?? {};
 		this.counter = Math.max(this.counter, merged.nextId - 1);
 		this.jobs.replaceAll(merged.jobs);
 	}

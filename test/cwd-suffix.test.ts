@@ -107,7 +107,7 @@ test("AC (f) detached-jobs notice text: every job is listed; the lines of anothe
 	const other = record("mon-2", { description: "build", ttlMs: 3_600_000 });
 	const endedOther = record("mon-3", { description: "deploy", state: "exited", exit: { code: 0, signal: null }, endedAt: T0 + 4_000 });
 	const lines = formatDetachedJobs([mine, other], [endedOther], T0 + 5_000, A)!.split("\n");
-	assert.equal(lines[0], "[pi-monitor] 2 jobs from an earlier pi session are still running, unwatched; 1 job ended since the last shutdown.");
+	assert.equal(lines[0], "[pi-monitor] 2 jobs from an earlier run of this session are still running, unwatched; 1 job ended since the last shutdown.");
 	assert.equal(lines[2], '- mon-1 test — running 5s, expires in 59m 55s · monitor_attach({"taskId": "mon-1"}) to watch it again, monitor_stop to end it');
 	assert.equal(lines[3], '- mon-2 build — running 5s, expires in 59m 55s · monitor_attach({"taskId": "mon-2"}) to watch it again, monitor_stop to end it · [~/dev/b]');
 	assert.equal(lines[5], `- mon-3 deploy — exit 0 after 4s · logs: ${endedOther.logs.stdout} (stderr: ${endedOther.logs.stderr}); monitor_attach("mon-3") for its last lines · [~/dev/b]`);
@@ -159,22 +159,22 @@ test("AC (e): from the session in A, monitor_list and /monitors end the line of 
 	await gone(a, "mon-2");
 });
 
-test("AC (f): the detached-jobs notice of a session in A lists every job — the one of A without, the one of B with the suffix; details keep bare ids", { timeout: 20_000 }, async () => {
-	const first = harness({ cwd: A });
+test("AC (f) NUT-186: the detached-jobs notice of a session in A lists its own job only — the one B started is not announced to it (B's start heard nothing of A's either; both jobs are in every monitor_list, each with its directory); details keep bare ids", { timeout: 20_000 }, async () => {
+	const first = harness({ cwd: A, sessionCwd: () => A, owner: () => ({ sessionId: "sess-a" }) });
 	first.start("sleep 30", { description: "test", persistent: true });
 	first.rt.shutdown();
-	const second = sessionOver(first.dir, B, B);
-	second.rt.reconcile();
+	const second = sessionOver(first.dir, B, B, { owner: () => ({ sessionId: "sess-b" }) });
+	assert.equal(second.rt.reconcile(), undefined, "B, a new session, is told nothing about A's job");
 	second.start("sleep 30", { description: "build", persistent: true });
 	second.rt.shutdown();
-	const a = harness({ logDirectory: first.dir, sessionCwd: () => A });
+	const a = harness({ logDirectory: first.dir, sessionCwd: () => A, owner: () => ({ sessionId: "sess-a" }) }); // A, started again
 	const notice = a.rt.reconcile()!;
 	const lines = notice.text.split("\n");
-	assert.equal(lines.length, 4);
-	assert.equal(lines[0], "[pi-monitor] 2 jobs from an earlier pi session are still running, unwatched; 0 jobs ended since the last shutdown.");
+	assert.equal(lines.length, 3);
+	assert.equal(lines[0], "[pi-monitor] 1 job from an earlier run of this session is still running, unwatched; 0 jobs ended since the last shutdown.");
 	assert.match(lines[2], /^- mon-1 test — running \d+s, expires in (23h 59m|24h 00m) · monitor_attach\(\{"taskId": "mon-1"\}\) to watch it again, monitor_stop to end it$/);
-	assert.match(lines[3], /^- mon-2 build — running \d+s, expires in (23h 59m|24h 00m) · monitor_attach\(\{"taskId": "mon-2"\}\) to watch it again, monitor_stop to end it · \[~\/dev\/b\]$/);
-	assert.deepEqual(notice.details.running.map((job) => job.taskId), ["mon-1", "mon-2"]);
+	assert.deepEqual(notice.details.running.map((job) => job.taskId), ["mon-1"], "B's job is not in A's notice");
+	assert.match(a.rt.list().text.split("\n")[1], /^- mon-2 \[bash\] build — running \d+s, watch ended\(detached\) · \[~\/dev\/b\] · \[session sess-b\]$/, "but it is in A's monitor_list, with its directory and its owner");
 	a.rt.stop({ taskId: "all" });
 	await gone(a, "mon-1");
 	await gone(a, "mon-2");

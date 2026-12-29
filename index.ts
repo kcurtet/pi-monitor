@@ -16,8 +16,10 @@
  * session's shutdown only detaches the watches (the processes outlive pi),
  * and every `session_start` reconciles the registry — dead jobs recorded,
  * expired TTLs killed, old records pruned — then appends one informational
- * `detached-jobs` message to the session without starting a turn (idle: at
- * once, before the next prompt; busy: at the end of the running turn).
+ * `detached-jobs` message about **this session's own jobs** (every job records
+ * the pi session that started it; another session's are never announced here)
+ * without starting a turn (idle: at once, before the next prompt; busy: at the
+ * end of the running turn).
  *
  * While there is something to show, one status line in pi's footer (key
  * `pi-monitor`) summarises the jobs — running count, per-job state, blocked
@@ -136,7 +138,16 @@ const MonitorStopParams = Type.Object(
  */
 export default function monitorExtension(pi: ExtensionAPI) {
 	let footer: FooterController | undefined;
-	const runtime = new MonitorRuntime({ deliver: (notice) => notify(pi, notice), sessionCwd: () => process.cwd(), onJobsChanged: () => footer?.refresh() });
+	/** The pi session this AgentSession is (`ctx.sessionManager.getSessionId()`, read at every `session_start`): the owner of every job started here. Undefined until then. */
+	let sessionId: string | undefined;
+	// Who starts a job here (NUT-186): the session — the key, the one whose next start is told about the job — and, as a label for
+	// the listings, the herdr pane it runs in (herdr's own variable; a pane id is reused after a herdr restart, so never a key).
+	const runtime = new MonitorRuntime({
+		deliver: (notice) => notify(pi, notice),
+		sessionCwd: () => process.cwd(),
+		owner: () => (sessionId === undefined ? undefined : { sessionId, ...(process.env.HERDR_PANE_ID ? { paneId: process.env.HERDR_PANE_ID } : {}) }),
+		onJobsChanged: () => footer?.refresh(),
+	});
 
 	pi.registerTool({
 		name: "monitor",
@@ -193,8 +204,9 @@ export default function monitorExtension(pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		footer?.stop();
 		footer = undefined;
+		sessionId = ctx.sessionManager.getSessionId(); // every reason alike: /reload fires it again on the same session, /new on a new one
 		// Durable jobs (spec R3): reconcile the registry file, then — only when there is something to list — one
-		// informational message about the jobs still running and the ones that ended since the last shutdown.
+		// informational message about this session's own jobs (NUT-186): the ones still running and the ones that ended since its last shutdown.
 		// `triggerTurn: false`: while the session is idle pi appends the message at once, without starting a turn
 		// (extensions.md, "pi.sendMessage": "Without it, an idle session stores the message without starting a
 		// turn"; agent-session.js sendCustomMessage → _appendCustomMessage); should the session be busy, it is
