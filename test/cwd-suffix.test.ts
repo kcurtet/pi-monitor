@@ -174,7 +174,7 @@ test("AC (f) NUT-186: the detached-jobs notice of a session in A lists its own j
 	assert.equal(lines[0], "[pi-monitor] 1 job from an earlier run of this session is still running, unwatched; 0 jobs ended since the last shutdown.");
 	assert.match(lines[2], /^- mon-1 test — running \d+s, expires in (23h 59m|24h 00m) · monitor_attach\(\{"taskId": "mon-1"\}\) to watch it again, monitor_stop to end it$/);
 	assert.deepEqual(notice.details.running.map((job) => job.taskId), ["mon-1"], "B's job is not in A's notice");
-	assert.match(a.rt.list().text.split("\n")[1], /^- mon-2 \[bash\] build — running \d+s, watch ended\(detached\) · \[~\/dev\/b\]$/, "but it is in A's monitor_list, with its directory");
+	assert.match(a.rt.list().text.split("\n")[1], /^- mon-2 \[bash\] build — running \d+s, watch ended\(detached\) · \[~\/dev\/b\] · \[session sess-b\]$/, "but it is in A's monitor_list, with its directory and its owner");
 	a.rt.stop({ taskId: "all" });
 	await gone(a, "mon-1");
 	await gone(a, "mon-2");

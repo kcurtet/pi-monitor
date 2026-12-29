@@ -332,13 +332,13 @@ export class MonitorRuntime {
 		return { text: `No running monitor with taskId ${taskId}. Use monitor_list to see running watches.`, details: { stopped: [] } };
 	}
 
-	/** `monitor_list` and `/monitors`: jobs running first with their watch status, then the ws watches. The text ends with `MONITOR_LIST_NOTE` when the listing checked a job this runtime holds no handle for. */
+	/** `monitor_list` and `/monitors`: jobs running first with their watch status, then the ws watches — every session's jobs (one registry), a job another session started named with its owner. The text ends with `MONITOR_LIST_NOTE` when the listing checked a job this runtime holds no handle for. */
 	list(): OpResult<ReturnType<typeof monitorListDetails>> {
 		this.refresh();
 		const checked = this.checkLiveness();
 		const { jobs, ws } = this.overview();
 		const now = this.now;
-		const text = formatMonitorList(jobs, ws, now, this.isStalled, this.sessionCwd);
+		const text = formatMonitorList(jobs, ws, now, this.isStalled, this.sessionCwd, this.sessionId);
 		return { text: checked > 0 ? `${text}\n${MONITOR_LIST_NOTE}` : text, details: monitorListDetails(jobs, ws, now, this.isStalled) };
 	}
 
@@ -348,7 +348,7 @@ export class MonitorRuntime {
 		this.checkLiveness();
 		const { jobs, ws } = this.overview();
 		const now = this.now;
-		return [...jobs.map((job) => formatJobMonitorsLine(job, this.eventsDelivered(job.id), now, this.isStalled(job), this.sessionCwd)), ...ws.map((w) => formatWsLine(w, now))];
+		return [...jobs.map((job) => formatJobMonitorsLine(job, this.eventsDelivered(job.id), now, this.isStalled(job), this.sessionCwd, this.sessionId)), ...ws.map((w) => formatWsLine(w, now))];
 	}
 
 	/** `/monitors <id>`: the job's last log lines; an unknown id and a ws watch are answers, not throws. */

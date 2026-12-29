@@ -63,7 +63,12 @@ test("NUT-186 AC: two pi sessions, A and B, with different cwds — A starts a j
 
 	const b = again(a, B, "sess-b");
 	assert.equal(b.rt.reconcile(), undefined, "B is told nothing: the job is not its own");
-	assert.match(b.rt.list().text, /^- mon-1 \[bash\] a one — running \d+s, watch ended\(detached\)/, "the registry is still one: B lists A's job");
+	const listed = b.rt.list();
+	assert.match(listed.text, /^- mon-1 \[bash\] a one — running \d+s, watch ended\(detached\) · \[\/sessions\/a\] · \[session sess-a\]$/m, "the registry is still one: B lists A's job, with its directory and its owner");
+	assert.match(listed.text, /\nA job of another pi session [^\n]*$/, "then the note");
+	assert.deepEqual(listed.details.jobs[0].owner, { sessionId: "sess-a" }, "and the details name the owner");
+	assert.match(b.rt.lines()[0], /^- mon-1 \[bash\] a one — running \d+s, watch ended\(detached\) · 0 events · \S+ · \S+ · \[\/sessions\/a\] · \[session sess-a\]$/, "/monitors names it too, last");
+	assert.match(a.rt.list().text, /^- mon-1 \[bash\] a one — running \d+s, watch ended\(detached\)$/, "A's own listing names no owner");
 	assert.deepEqual(onDisk(b).shutdowns, { "sess-a": onDisk(b).lastShutdownAt }, "B's start wrote no shutdown of its own");
 
 	const reloaded = again(a, A, "sess-a");
