@@ -133,6 +133,24 @@ test("AC (i) pure: merge by id — the record with the higher updatedAt wins; a 
 	assert.equal(tie.jobs[0].description, "memory");
 });
 
+test("NUT-186: a record's `owner` travels through the file — { sessionId, paneId } as written, absent when the record has none (a file from before the change); an owner that is not an object with a string sessionId is dropped on load, a non-string paneId with it", () => {
+	const withPane = record("mon-1", { owner: { sessionId: "sess-a", paneId: "w1:p1" } });
+	const bare = record("mon-2", { owner: { sessionId: "sess-b" } });
+	const none = record("mon-3");
+	const back = parse(serialise({ ...empty(), jobs: [withPane, bare, none] }))!;
+	assert.deepEqual(back.jobs[0].owner, { sessionId: "sess-a", paneId: "w1:p1" }, "the key and the label both survive the round trip");
+	assert.deepEqual(back.jobs[1].owner, { sessionId: "sess-b" }, "a session outside herdr has no pane");
+	assert.equal("owner" in back.jobs[2], false, "no owner field is invented for a record without one");
+	const text = JSON.stringify({ version: 1, lastShutdownAt: null, nextId: 4, jobs: [
+		{ ...record("mon-1"), owner: "sess-a" },
+		{ ...record("mon-2"), owner: {} },
+		{ ...record("mon-3"), owner: { sessionId: "sess-c", paneId: 7 } },
+		{ ...record("mon-4"), owner: { sessionId: "" } },
+	] });
+	const damaged = parse(text)!;
+	assert.deepEqual(damaged.jobs.map((job) => job.owner), [undefined, undefined, { sessionId: "sess-c" }, undefined], "a malformed owner reads as none; a malformed paneId is dropped, its sessionId kept");
+});
+
 test("AC (f) pure: expiresAt is startedAt + ttlMs (the default 24 h when a record has none); isPastTtl at the expiry instant; prunable = terminal and ended more than 24 h ago", () => {
 	const job = record("mon-1", { ttlMs: 60_000 });
 	assert.equal(expiresAt(job), T0 + 60_000);

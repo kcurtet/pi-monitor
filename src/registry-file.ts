@@ -18,7 +18,7 @@
  */
 
 import { feedLine, notBlocked, type BlockedFlag } from "./blocked.ts";
-import type { JobRecord, WatchStatus } from "./jobs.ts";
+import type { JobOwner, JobRecord, WatchStatus } from "./jobs.ts";
 import { DEFAULT_TTL_MS, compileNotifyOn, notifyOnText } from "./policy.ts";
 
 export const REGISTRY_VERSION = 1;
@@ -52,9 +52,18 @@ function toStored(job: JobRecord): StoredJob {
 }
 
 function toRecord(stored: StoredJob): JobRecord {
-	const { policy, ...rest } = stored;
+	const { policy, owner: storedOwner, ...rest } = stored;
 	const { notifyOn, ...quiet } = policy;
-	return { ...rest, policy: { ...quiet, notifyOn: compileOrNone(notifyOn) }, blocked: rest.blocked ?? notBlocked() };
+	const owner = ownerOrNone(storedOwner);
+	return { ...rest, policy: { ...quiet, notifyOn: compileOrNone(notifyOn) }, blocked: rest.blocked ?? notBlocked(), ...(owner ? { owner } : {}) }; // no `owner` key for a record without one: the in-memory shape of a file from before NUT-186
+}
+
+/** The stored owner as data: kept when it names a session (`sessionId` a non-empty string), its `paneId` only when it is a string; anything else reads as no owner (a record nobody is told about). */
+function ownerOrNone(value: unknown): JobOwner | undefined {
+	if (typeof value !== "object" || value === null) return undefined;
+	const owner = value as Record<string, unknown>;
+	if (typeof owner.sessionId !== "string" || owner.sessionId === "") return undefined;
+	return typeof owner.paneId === "string" ? { sessionId: owner.sessionId, paneId: owner.paneId } : { sessionId: owner.sessionId };
 }
 
 function compileOrNone(pattern: string | undefined): RegExp | undefined {
