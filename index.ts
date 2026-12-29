@@ -16,8 +16,10 @@
  * session's shutdown only detaches the watches (the processes outlive pi),
  * and every `session_start` reconciles the registry — dead jobs recorded,
  * expired TTLs killed, old records pruned — then appends one informational
- * `detached-jobs` message to the session without starting a turn (idle: at
- * once, before the next prompt; busy: at the end of the running turn).
+ * `detached-jobs` message about **this session's own jobs** (every job records
+ * the pi session that started it; another session's are never announced here)
+ * without starting a turn (idle: at once, before the next prompt; busy: at the
+ * end of the running turn).
  *
  * While there is something to show, one status line in pi's footer (key
  * `pi-monitor`) summarises the jobs — running count, per-job state, blocked

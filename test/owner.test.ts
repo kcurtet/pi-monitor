@@ -129,6 +129,29 @@ test("NUT-186 AC: records without an owner (a jobs.json from before the change) 
 	assert.equal(fromCorrupt.rt.list().text, "No running monitors.");
 });
 
+test("NUT-186 README: the restart section says the notice is scoped to the owner (every job records its session; /reload keeps the id; /new is another owner, told nothing; a job that ended unwatched is announced to its owner only; old records are never announced), the listings name the owner, the registry shape carries shutdowns, and the smoke's restart path continues the same session", () => {
+	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+	const section = readme.slice(readme.indexOf("## What happens across restarts"), readme.indexOf("## Development"));
+	for (const pattern of [
+		/\*\*The notice is scoped to the owner\.\*\*/,
+		/`owner\.sessionId`, from `ctx\.sessionManager\.getSessionId\(\)`/,
+		/`owner\.paneId` is the herdr pane that session runs in, `HERDR_PANE_ID` — a label for the listings, never the key/,
+		/A session is told at a start only about \*\*its own\*\* jobs, compared against \*\*its own\*\* last shutdown/,
+		/`\/reload` keeps the session id and so hears about the jobs it started before the reload/,
+		/a session started for another project hears nothing of the jobs other sessions left running/,
+		/announced at the next start of its owner only \(`exit unknown`, its logs kept\)/,
+		/an old `jobs\.json`\) is listed and never announced/,
+		/` \· \[pane w5Q:p1\]` under herdr, ` \· \[session <id>\]` outside it/,
+		/`\{ version: 1, lastShutdownAt, shutdowns, nextId, jobs: \[\.\.\.\] \}`/,
+	]) {
+		assert.match(section, pattern, `README mentions ${pattern}`);
+	}
+	assert.match(readme, /start \*\*that session\*\* again \(`pi -c`, the most recent session of the directory\)/, "the smoke's restart path continues the session that started the job");
+	assert.match(readme, /A new session instead \(`--no-session`, or a session started in another directory\) gets no message and still lists the job, named with its owner/);
+	assert.doesNotMatch(section, /reconciles the registry and appends the `detached-jobs` message/, "the new session of a /new is no longer said to receive the notice");
+	assert.doesNotMatch(readme, /#[0-9]+|issue [0-9]+|NUT-/, "the README names no ticket");
+});
+
 test("NUT-186: a session with no shutdown time of its own (pi crashed: no session_shutdown) is told about every job it owns that the registry still lists — the running ones and the ended ones", { timeout: 20_000 }, async () => {
 	const a = session(A, "sess-a");
 	a.start("echo hi", { description: "quick", persistent: true }); // mon-1 ends at once, its exit recorded by its handle
