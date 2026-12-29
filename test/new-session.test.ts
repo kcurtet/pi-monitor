@@ -46,7 +46,11 @@ function freshAgentDir(): string {
 
 /** Every process group started here (by pgid, never by name), killed in the `after` below. */
 const pgids: number[] = [];
+/** The pane this test itself runs in (herdr sets it): the pane a job's owner is labelled with is pinned per test, and restored here. */
+const ownPane = process.env.HERDR_PANE_ID;
 after(() => {
+	if (ownPane === undefined) delete process.env.HERDR_PANE_ID;
+	else process.env.HERDR_PANE_ID = ownPane;
 	for (const pgid of pgids) {
 		if (pgid <= 0) continue;
 		try {
@@ -98,7 +102,8 @@ interface FakeSession {
 	call(tool: string, params?: Record<string, unknown>): Promise<{ text: string; details: Record<string, unknown> }>;
 }
 
-function fakeSession(): FakeSession {
+/** A fake session with pi's TUI context; `sessionId` is what `ctx.sessionManager.getSessionId()` answers (who owns the jobs started here, NUT-186). */
+function fakeSession(sessionId: string): FakeSession {
 	const tools = new Map<string, ToolLike>();
 	const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
 	const messages: Sent[] = [];
@@ -106,6 +111,7 @@ function fakeSession(): FakeSession {
 	const notifications: FakeSession["notifications"] = [];
 	const ctx = {
 		hasUI: true,
+		sessionManager: { getSessionId: () => sessionId },
 		mode: "tui",
 		ui: {
 			setStatus(key: string, text: string | undefined) {
@@ -169,7 +175,7 @@ const gone = (pgid: number) => waitFor(() => (groupAlive(pgid) ? undefined : tru
  * with the glue's registrations of each.
  */
 async function newSession(monitorExtension: Awaited<ReturnType<typeof loadGlue>>): Promise<{ a: FakeSession; b: FakeSession; first: string }> {
-	const a = fakeSession();
+	const a = fakeSession("sess-a");
 	let b: FakeSession | undefined;
 	try {
 		monitorExtension(a.api);
@@ -179,7 +185,7 @@ async function newSession(monitorExtension: Awaited<ReturnType<typeof loadGlue>>
 		await a.shutdown({ type: "session_shutdown", reason: "new" });
 		assert.deepEqual(jobOnDisk(first)?.watch, { status: "ended", reason: "detached" }, "the shutdown detached the watch and killed nothing");
 
-		b = fakeSession();
+		b = fakeSession("sess-b");
 		monitorExtension(b.api); // what pi does on /new: the same module, a new ExtensionAPI
 		await b.start({ type: "session_start", reason: "new" });
 		return { a, b, first };
@@ -196,7 +202,7 @@ test("after /new the new session's runtime is live: a job started there reaches 
 	try {
 		const detached = b.messages.filter((sent) => sent.message.customType === "monitor-detached");
 		assert.equal(detached.length, 0, "session B is a new session: session A's job is not announced to it (NUT-186 — the notice goes to the session that started the job)");
-		assert.match((await b.call("monitor_list")).text, /^- mon-1 \[bash\] before new — running \d+s, watch ended\(detached\)$/m, "and it is listed all the same: the registry is one");
+		assert.match((await b.call("monitor_list")).text, /^- mon-1 \[bash\] before new — running \d+s, watch ended\(detached\)( · \[(?:pane|session) \S+\])?$/m, "and it is listed all the same, named with its owner (the pane of this very process under herdr, else the session): the registry is one");
 
 		const started = await b.call("monitor", { command: "sleep 1", description: "after new" });
 		const id = started.details.taskId as string;
@@ -272,18 +278,63 @@ test("README: /new, /resume and /fork are documented as session switches — the
 	assert.match(section, /nothing of it is delivered to the new session/);
 });
 
+test("NUT-186: a job records the pi session that started it (`ctx.sessionManager.getSessionId()`) as its owner and its herdr pane (`HERDR_PANE_ID`) as a label; a /reload keeps the id and is told about the job; a /new is another owner, told nothing, and its own job records it", { timeout: 20_000 }, async () => {
+	const factory = await loadGlue();
+	process.env.HERDR_PANE_ID = "w1:p1";
+	const a = fakeSession("sess-a");
+	let reloaded: FakeSession | undefined;
+	let next: FakeSession | undefined;
+	try {
+		factory(a.api);
+		await a.start({ type: "session_start", reason: "startup" });
+		const first = (await a.call("monitor", { command: "sleep 30", description: "owned", persistent: true })).details.taskId as string;
+		assert.deepEqual(jobOnDisk(first)?.owner, { sessionId: "sess-a", paneId: "w1:p1" }, "the record names its owner: the session (the key) and the pane (a label)");
+		await pgidOf(a, first);
+		await a.shutdown({ type: "session_shutdown", reason: "reload" });
+		assert.deepEqual(onDisk()?.shutdowns, { "sess-a": onDisk()?.lastShutdownAt }, "the shutdown is recorded under the session's id");
+
+		process.env.HERDR_PANE_ID = "w1:p2"; // the same session, after the reload, in another pane: the id is what counts
+		reloaded = fakeSession("sess-a");
+		factory(reloaded.api);
+		await reloaded.start({ type: "session_start", reason: "reload" });
+		const detached = reloaded.messages.filter((sent) => sent.message.customType === "monitor-detached");
+		assert.equal(detached.length, 1, "the reloaded session keeps its id: it is told about its own job");
+		assert.equal(detached[0].triggerTurn, false, "without starting a turn");
+		assert.match(String(detached[0].message.content), /\[pi-monitor\] 1 job from an earlier run of this session is still running, unwatched; 0 jobs ended since the last shutdown\./);
+
+		next = fakeSession("sess-b"); // what pi does on /new: the same module, a new ExtensionAPI — and a new session id
+		factory(next.api);
+		await next.start({ type: "session_start", reason: "new" });
+		assert.equal(next.messages.filter((sent) => sent.message.customType === "monitor-detached").length, 0, "a new session is another owner: told nothing");
+		const second = (await next.call("monitor", { command: "sleep 30", description: "after new", persistent: true })).details.taskId as string;
+		assert.deepEqual(jobOnDisk(second)?.owner, { sessionId: "sess-b", paneId: "w1:p2" }, "and its own job records it");
+		assert.match((await next.call("monitor_list")).text, /^- mon-1 \[bash\] owned — running \d+s, watch ended\(detached\) · \[pane w1:p1\]$/m, "the listing of the new session names the owner of the old session's job");
+		await pgidOf(next, second);
+	} finally {
+		await next?.shutdown();
+		await reloaded?.shutdown();
+		await a.shutdown();
+	}
+});
+
+test("glue source: the owner is the session id ctx.sessionManager gives at session_start, with HERDR_PANE_ID as its pane label", () => {
+	const glue = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
+	assert.match(glue, /pi\.on\("session_start", async \(_event, ctx\) => \{[\s\S]*?ctx\.sessionManager\.getSessionId\(\)/, "read at every session_start (a /new runs the factory again; /reload fires it again on the same id)");
+	assert.match(glue, /process\.env\.HERDR_PANE_ID/, "the pane: a label, from herdr's own variable");
+});
+
 test("glue source: no module-scope `pi` — each factory call builds its runtime with a deliver that closes over its own session's `pi`", () => {
 	// A module-scope `pi` that the factory reassigns lets a runtime deliver into whichever session ran the factory last;
 	// a shut-down runtime delivers nothing, so only the source can pin that the old one never *could* reach the new session.
 	const glue = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
 	assert.doesNotMatch(glue, /^let pi\b/m, "no module-scope `let pi` for the factory to reassign");
 	assert.doesNotMatch(glue, /^const pi\b/m, "no module-scope `const pi`");
-	assert.match(glue, /export default function monitorExtension\(pi: ExtensionAPI\) \{[\s\S]*?new MonitorRuntime\(\{ deliver: \(notice\) => notify\(pi, notice\)/, "the runtime's deliver closes over the factory's own parameter");
+	assert.match(glue, /export default function monitorExtension\(pi: ExtensionAPI\) \{[\s\S]*?new MonitorRuntime\(\{\s*deliver: \(notice\) => notify\(pi, notice\)/, "the runtime's deliver closes over the factory's own parameter");
 });
 
 test("#16: monitor with an invalid notifyOn answers an error result (isError: true, one line quoting the pattern and the regex error, nothing started) — the execute does not reject", { timeout: 20_000 }, async () => {
 	const factory = await loadGlue();
-	const session = fakeSession();
+	const session = fakeSession("sess-x");
 	factory(session.api);
 	await session.start({ type: "session_start", reason: "startup" });
 	try {
