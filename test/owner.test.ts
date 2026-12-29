@@ -79,6 +79,35 @@ test("NUT-186 AC: two pi sessions, A and B, with different cwds — A starts a j
 	await reloaded.stopAll();
 });
 
+/** A job of another session to act on: A (in A) started `a one` and shut down; B (in B) reconciled — told nothing — and holds the job as a foreign one. */
+async function foreignJob(): Promise<{ a: Harness; b: Harness }> {
+	const a = session(A, "sess-a");
+	a.start("sleep 30", { description: "a one", persistent: true });
+	a.rt.shutdown();
+	const b = again(a, B, "sess-b");
+	assert.equal(b.rt.reconcile(), undefined);
+	return { a, b };
+}
+
+test("NUT-186: monitor_attach names the owner of a job another session started — `Attached to job mon-1 [/sessions/a] [session sess-a] (…)`, and the same id in its second-watch refusal and its answer on the ended job", { timeout: 20_000 }, async () => {
+	const { b } = await foreignJob();
+	const attached = b.rt.attach({ taskId: "mon-1" });
+	assert.equal(attached.details.attached, true);
+	assert.match(attached.text, /^Attached to job mon-1 \[\/sessions\/a\] \[session sess-a\] \(a one, running \d+s\): /, "the answer names the directory, then the owner");
+	assert.match(b.rt.attach({ taskId: "mon-1" }).text, /^mon-1 \[\/sessions\/a\] \[session sess-a\] \(a one\) already has an active watch — one watch per job\. /, "the refusal of a second watch too");
+	b.rt.stop({ taskId: "mon-1" });
+	await gone(b, "mon-1");
+	assert.match(b.rt.attach({ taskId: "mon-1" }).text, /^Job mon-1 \[\/sessions\/a\] \[session sess-a\] \(a one\) already ended: killed\(stopped\) after \d+s\. No watch was created\./, "and the answer on the ended job");
+});
+
+test("NUT-186: monitor_stop names the owner of a job another session started — `Stopped mon-1 [/sessions/a] [session sess-a] (…)`, and the same id in its nothing-to-stop answer", { timeout: 20_000 }, async () => {
+	const { b } = await foreignJob();
+	assert.match(b.rt.stop({ taskId: "mon-1" }).text, /^Stopped mon-1 \[\/sessions\/a\] \[session sess-a\] \(a one\): its process group was signalled/, "the answer names the directory, then the owner");
+	await gone(b, "mon-1");
+	assert.match(b.rt.stop({ taskId: "mon-1" }).text, /^mon-1 \[\/sessions\/a\] \[session sess-a\] \(a one\) already ended \(killed\(stopped\) after \d+s\); nothing to stop\.$/, "the nothing-to-stop answer too");
+	assert.equal(b.rt.stop({ taskId: "mon-1" }).details.stopped.length, 0);
+});
+
 test("NUT-186 AC: a job that ends while nobody watches is announced at the next start of its owner only (exit unknown, its logs kept) — even though another session shut down after it ended; a /new session is told nothing and the job stays in the registry", { timeout: 20_000 }, async () => {
 	const a = session(A, "sess-a");
 	a.start("echo done; sleep 0.4", { description: "ended while down", persistent: true });

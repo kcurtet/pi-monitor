@@ -31,7 +31,7 @@ import { cwdSuffix, logDirectory, type LogPaths } from "./paths.ts";
 import { DEFAULT_TTL_MS, InvalidNotifyOn, isEventLine, notifyOnText, resolveTtlMs, resolveWatchPolicy, type PolicyDefaults, type PolicyRefusal, type RefusalResult, type TtlParams, type WatchPolicy, type WatchPolicyParams } from "./policy.ts";
 import { detachedWatch, emptyRegistry, isPastTtl, merge, prunable, replayBlocked, replayLines, type RegistryFile } from "./registry-file.ts";
 import { createRegistryStore, type RegistryStore } from "./registry-store.ts";
-import { formatJobState, formatJobMonitorsLine, formatJobTail, formatMonitorList, formatWsLine, monitorListDetails, WatchRegistry } from "./registry.ts";
+import { formatJobState, formatJobMonitorsLine, formatJobTail, formatMonitorList, formatWsLine, monitorListDetails, ownerSuffix, WatchRegistry } from "./registry.ts";
 import { formatAttachResult, formatInvalidNotifyOn, formatStarted, formatStopped, MONITOR_LIST_NOTE } from "./results.ts";
 import { readLastLines } from "./tail.ts";
 import { createTaskIdAssigner } from "./task-id.ts";
@@ -129,7 +129,7 @@ export class MonitorRuntime {
 	private readonly touched = new Set<string>();
 	private readonly store: RegistryStore;
 	private readonly setTimer: NonNullable<MonitorRuntimeOptions["setTimer"]>;
-	/** When this runtime last shut down (saved in the registry); null until then. */
+	/** When this runtime last shut down (saved in the registry); null until then. Informational only since NUT-186 — the file's `lastShutdownAt`, the latest shutdown of any session, is kept for the file's shape and for older files; what a session start compares its jobs' ends with is the per-session `shutdowns`. */
 	private lastShutdownAt: number | null = null;
 	/** When each pi session last shut down, by session id, as the registry knows them (this one's own written at `shutdown()`); what a session start compares its jobs' ends with. */
 	private shutdowns: Record<string, number> = {};
@@ -178,9 +178,9 @@ export class MonitorRuntime {
 		return owner !== undefined && job.owner?.sessionId === owner.sessionId;
 	}
 
-	/** A job's id as a result names it: `mon-2 [~/dev/b]` when the job's cwd is not the session's, the bare id otherwise. */
+	/** A job's id as a result names it: `mon-2 [~/dev/b] [session x]` when the job is not the session's — another directory, another session's — the bare id otherwise. */
 	private named(job: JobRecord): string {
-		return `${job.id}${cwdSuffix(job.cwd, this.sessionCwd, " ")}`;
+		return `${job.id}${cwdSuffix(job.cwd, this.sessionCwd, " ")}${ownerSuffix(job.owner, this.sessionId, " ")}`;
 	}
 
 	/** This runtime's pi session id, when the glue gave it one: what the listings compare a job's owner with. */
@@ -242,7 +242,7 @@ export class MonitorRuntime {
 		if (job.state !== "running" || !groupAlive(job.pgid)) {
 			if (job.state === "running") this.recordGone(job); // the record said running, the process is not: it ended while nobody watched
 			const tails = { stdout: lastLines(readLastLines(job.logs.stdout)), stderr: lastLines(readLastLines(job.logs.stderr)) };
-			return { text: formatJobEnded(job, tails, this.now, this.sessionCwd), details: { taskId, attached: false, blocked: false, stalled: false, state: job.state, exit: job.exit ?? null } };
+			return { text: formatJobEnded(job, tails, this.now, this.sessionCwd, this.sessionId), details: { taskId, attached: false, blocked: false, stalled: false, state: job.state, exit: job.exit ?? null } };
 		}
 		const handle = this.handles.get(taskId) ?? this.observe(job);
 		if (this.observed.has(taskId)) this.replayBlockedFlag(job); // a job of another session: its flag is read from its logs (the record's may be stale)
@@ -272,7 +272,7 @@ export class MonitorRuntime {
 		this.persist();
 		const blocked = job.blocked.blocked ? job.blocked.question : undefined;
 		return {
-			text: formatAttachResult({ id: taskId, description: job.description, policy, runningMs: this.now - job.startedAt, blocked, cwd: job.cwd }, this.sessionCwd),
+			text: formatAttachResult({ id: taskId, description: job.description, policy, runningMs: this.now - job.startedAt, blocked, cwd: job.cwd, owner: job.owner }, this.sessionCwd, this.sessionId),
 			details: { taskId, attached: true, blocked: blocked !== undefined, stalled: this.isStalled(job), ...(blocked !== undefined ? { question: blocked } : {}), policyRestored: restore, timeoutMs: policy.timeoutMs, persistent: policy.persistent, untilExit: policy.untilExit, stallMs: policy.stallMs, ...(policy.notifyOn ? { notifyOn: notifyOnText(policy.notifyOn) } : {}) },
 		};
 	}
@@ -322,7 +322,7 @@ export class MonitorRuntime {
 				return { text: `${this.named(job)} (${job.description}) already ended (${formatJobState(job, this.now)}); nothing to stop.`, details: { stopped: [] } };
 			}
 			this.stopJob(job, "stopped");
-			return { text: formatStopped({ id: taskId, description: job.description, kind: "job", cwd: job.cwd }, this.sessionCwd), details: { stopped: [taskId] } };
+			return { text: formatStopped({ id: taskId, description: job.description, kind: "job", cwd: job.cwd, owner: job.owner }, this.sessionCwd, this.sessionId), details: { stopped: [taskId] } };
 		}
 		const watch = this.watches.get(taskId);
 		if (watch) {

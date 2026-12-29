@@ -8,6 +8,8 @@
 
 import { questionText } from "./blocked.ts";
 import { formatElapsed } from "./footer.ts";
+import type { JobOwner } from "./jobs.ts";
+import { ownerSuffix } from "./registry.ts";
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, InvalidNotifyOn, type RefusalResult, type WatchPolicy } from "./policy.ts";
 import type { LogPaths } from "./paths.ts";
 import { cwdSuffix } from "./paths.ts";
@@ -115,17 +117,17 @@ function cap(text: string): string {
 	return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-/** `monitor_attach` on a running job; `blocked` (the marker's question) adds that the job is blocked, with the instruction in short. A job whose cwd is not `sessionCwd` is named `mon-N [dir]`. */
-export function formatAttachResult(view: { id: string; description: string; policy: WatchPolicy; runningMs: number; blocked?: string; cwd?: string }, sessionCwd?: string): string {
+/** `monitor_attach` on a running job; `blocked` (the marker's question) adds that the job is blocked, with the instruction in short. A job whose cwd is not `sessionCwd` is named `mon-N [dir]`, a job another session started `mon-N [dir] [owner]` (`sessionId` given; `./registry.ts`). */
+export function formatAttachResult(view: { id: string; description: string; policy: WatchPolicy; runningMs: number; blocked?: string; cwd?: string; owner?: JobOwner }, sessionCwd?: string, sessionId?: string): string {
 	const blocked = view.blocked === undefined ? "" : ` The job is blocked: ${questionText(view.blocked)}. ${BLOCKED_SHORT}`;
 	const events = view.policy.untilExit
 		? "its new output is not delivered as events (untilExit): you get the notice when it exits, at the deadline, and if it blocks or stalls"
 		: "its new output from now on is delivered as events (nothing is replayed — read the log files for earlier output), then one notice when it exits";
-	return `Attached to job ${view.id}${cwdSuffix(view.cwd, sessionCwd, " ")} (${view.description}, running ${seconds(view.runningMs)}s): ${events}. ${cap(formatWatchExpiry(view.policy))}. Keep working — do not poll or sleep.${formatQuietPolicy(view.policy)}${blocked}`;
+	return `Attached to job ${view.id}${cwdSuffix(view.cwd, sessionCwd, " ")}${ownerSuffix(view.owner, sessionId, " ")} (${view.description}, running ${seconds(view.runningMs)}s): ${events}. ${cap(formatWatchExpiry(view.policy))}. Keep working — do not poll or sleep.${formatQuietPolicy(view.policy)}${blocked}`;
 }
 
-/** A job whose cwd is not `sessionCwd` is named `mon-N [dir]`; a ws watch has no job, hence no directory. */
-export function formatStopped(view: { id: string; description: string; kind: "job" | "ws"; cwd?: string }, sessionCwd?: string): string {
+/** A job whose cwd is not `sessionCwd` is named `mon-N [dir]`, a job another session started `mon-N [dir] [owner]`; a ws watch has no job, hence neither. */
+export function formatStopped(view: { id: string; description: string; kind: "job" | "ws"; cwd?: string; owner?: JobOwner }, sessionCwd?: string, sessionId?: string): string {
 	if (view.kind === "ws") return `Stopped ${view.id} (${view.description}): the WebSocket watch ended without a notice.`;
-	return `Stopped ${view.id}${cwdSuffix(view.cwd, sessionCwd, " ")} (${view.description}): its process group was signalled (SIGTERM, SIGKILL after 5 s) and its watch ended without a notice.`;
+	return `Stopped ${view.id}${cwdSuffix(view.cwd, sessionCwd, " ")}${ownerSuffix(view.owner, sessionId, " ")} (${view.description}): its process group was signalled (SIGTERM, SIGKILL after 5 s) and its watch ended without a notice.`;
 }

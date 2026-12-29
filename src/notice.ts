@@ -6,13 +6,13 @@
  */
 
 import { questionText } from "./blocked.ts";
-import type { JobExit } from "./jobs.ts";
+import type { JobExit, JobOwner } from "./jobs.ts";
 import type { LogPaths } from "./paths.ts";
 import { cwdSuffix } from "./paths.ts";
 import { MAX_EVENTS_PER_NOTICE, MAX_LINE_LENGTH } from "./policy.ts";
 import { formatElapsed } from "./footer.ts";
 import { expiresAt } from "./registry-file.ts";
-import { formatJobState, type JobStateView } from "./registry.ts";
+import { formatJobState, ownerSuffix, type JobStateView } from "./registry.ts";
 
 /** Running totals reported in a notice. */
 export interface NoticeStats {
@@ -177,6 +177,8 @@ export interface EndedJobView extends JobStateView {
 	logs: LogPaths;
 	/** Where the job runs; absent on a record that carries none. */
 	cwd?: string;
+	/** The session that started the job; absent on a record without one. */
+	owner?: JobOwner;
 }
 
 /** A job the `detached-jobs` notice names: the list-line fields plus when it expires (running) and its logs. */
@@ -218,11 +220,11 @@ export function formatDetachedJobs(running: readonly DetachedJobView[], ended: r
 	return out.join("\n");
 }
 
-/** `monitor_attach` on an ended job: its exit, then the last lines of both logs (stderr tagged); the id carries the cwd suffix when the job is not the session's. */
-export function formatJobEnded(job: EndedJobView, tails: { stdout: string[]; stderr: string[] }, now = Date.now(), sessionCwd?: string): string {
+/** `monitor_attach` on an ended job: its exit, then the last lines of both logs (stderr tagged); the id carries the cwd suffix when the job is not the session's, and the owner suffix (`sessionId` given) when another session started it. */
+export function formatJobEnded(job: EndedJobView, tails: { stdout: string[]; stderr: string[] }, now = Date.now(), sessionCwd?: string, sessionId?: string): string {
 	const body = (lines: string[]) => (lines.length === 0 ? "(no output)" : lines.join("\n"));
 	return [
-		`Job ${job.id}${cwdSuffix(job.cwd, sessionCwd, " ")} (${job.description}) already ended: ${formatJobState(job, now)}. No watch was created.`,
+		`Job ${job.id}${cwdSuffix(job.cwd, sessionCwd, " ")}${ownerSuffix(job.owner, sessionId, " ")} (${job.description}) already ended: ${formatJobState(job, now)}. No watch was created.`,
 		`Last lines of ${job.logs.stdout}:`,
 		body(tails.stdout),
 		`Last lines of ${job.logs.stderr} (tagged [stderr]):`,

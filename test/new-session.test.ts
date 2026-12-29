@@ -202,7 +202,7 @@ test("after /new the new session's runtime is live: a job started there reaches 
 	try {
 		const detached = b.messages.filter((sent) => sent.message.customType === "monitor-detached");
 		assert.equal(detached.length, 0, "session B is a new session: session A's job is not announced to it (NUT-186 — the notice goes to the session that started the job)");
-		assert.match((await b.call("monitor_list")).text, /^- mon-1 \[bash\] before new — running \d+s, watch ended\(detached\)( · \[(?:pane|session) \S+\])?$/m, "and it is listed all the same, named with its owner (the pane of this very process under herdr, else the session): the registry is one");
+		assert.match((await b.call("monitor_list")).text, /^- mon-1 \[bash\] before new — running \d+s, watch ended\(detached\) · \[(?:pane|session) \S+\]$/m, "and it is listed all the same, named with its owner (the pane of this very process under herdr, else the session): the registry is one");
 
 		const started = await b.call("monitor", { command: "sleep 1", description: "after new" });
 		const id = started.details.taskId as string;
