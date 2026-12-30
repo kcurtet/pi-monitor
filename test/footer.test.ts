@@ -175,7 +175,7 @@ test("AC (h) glue + README: one status key, painted per segment with the theme, 
 	assert.match(glue, /const STATUS_KEY = "pi-monitor";/);
 	assert.match(glue, /setStatus\(STATUS_KEY, paintFooter\(line, \(tone, text\) => ctx\.ui\.theme\.fg\(tone, text\)\)\)/);
 	assert.match(glue, /setStatus\(STATUS_KEY, undefined\)/);
-	assert.match(glue, /onJobsChanged: \(\) => footer\?\.refresh\(\)/);
+	assert.match(glue, /onJobsChanged: \(\) => \{\s*footer\?\.refresh\(\);\s*widget\?\.refresh\(\);\s*\}/); // both surfaces, NUT-215: a silent job enters the widget at its start
 	assert.match(glue, /sessionCwd: \(\) => process\.cwd\(\)/, "the session's cwd reaches the runtime through its seam (read at render time; the default made explicit)");
 	assert.match(glue, /const \{ jobs, elsewhere \} = runtime\.footerJobs\(\);\s*return formatFooter\(jobs, Date\.now\(\), \{ elsewhere \}\);/, "the runtime scopes the line; the rest is collapsed");
 	assert.match(glue, /pi\.on\("session_start", async \(_event, ctx\) => \{\s*footer\?\.stop\(\);\s*footer = undefined;/, "started at session start");

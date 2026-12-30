@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { renderWidget, widgetWidth, WIDGET_DESCRIPTION_CHARS, WIDGET_ENDED_LINGER_MS, WIDGET_KEY } from "../src/widget.ts";
+import { renderWidget, widgetWidth, WIDGET_DESCRIPTION_CHARS, WIDGET_ENDED_LINGER_MS } from "../src/widget.ts";
 import type { WidgetJob } from "../src/widget.ts";
 
 /**
@@ -70,8 +70,4 @@ test("AC (c): a narrow width cuts the last line first, drops it when no room is 
 test("the notice budget is a counter: lines dropped by the overflow cap are one total on its own line, never a list", () => {
 	const lines = renderWidget([job("mon-1", { lastLine: "tick", dropped: 3 }), job("mon-2", { dropped: 2 })], T0, 80);
 	assert.deepEqual(lines, ["● mon-1 job mon-1 · running 0s · tick", "● mon-2 job mon-2 · running 0s", "+5 dropped (overflow)"]);
-});
-
-test("the widget's status key is one, fixed", () => {
-	assert.equal(WIDGET_KEY, "pi-monitor-widget");
 });
