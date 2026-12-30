@@ -50,6 +50,20 @@ monitor 5 running · ⛔ mon-3 deploy 5s · ⚠ mon-4 test 1m 05s · mon-1 build
 - It shows those jobs running now — from every pi session sharing the registry, as far as this session has reloaded it (see "What happens across restarts"); a running job this session holds no handle for is checked against the process table on every tick, so one that ended while nobody watched leaves `running` by itself — **plus the ones that ended since this session started**, so their outcome stays visible; a touched job stays in full after its watch ended at the deadline and after it ended, until the next session start. With nothing of this session to show and nothing running anywhere, the status is cleared and the footer is back to its two built-in lines.
 - It updates every second while a job runs. Colours come from the pi theme, per job: `error` for a blocked job, `warning` for a stalled one, `dim` otherwise. No status is set in print/JSON mode (there is no footer).
 
+## Monitors widget
+
+Above the editor, pi shows a **widget with one line per job of the footer's set** — the whole list at a glance where the footer line has one segment each — while there is a job to show; with none, nothing is set (no empty box). `monitor_list` stays the detailed text. Two jobs running, one of them blocked a moment ago:
+
+```
+● mon-7 deploy to prod · blocked 2m 10s · ::monitor-blocked:: Deploy to prod? [y/n]
+● mon-8 clock on builder A · running 1m 20s · tick 3
++12 dropped (overflow)
+```
+
+- Each line: `● id description · state age · last line`. The **state** is `blocked` (the job's `::monitor-blocked::` flag), `stalled` (the watch's `stallMs` flag), `running` (under an attached watch), `quiet` (running with no watch: deadline reached, detached, started by another session) or `ended` with how it ended (`ended exit 0 · ran 12s`, `ended killed(ttl) · ran 1h 00m`); the **age** runs from the job's start. The **last line** is the job's last printed line (stderr tagged `[stderr]`), absent when nothing was printed yet. Blocked first, then stalled, then running, then quiet, then ended.
+- An ended job reads `ended` on the next tick and leaves the widget 5 s after its end. Lines the overflow cap dropped are **one counter** on their own line, never a list.
+- Every line is cut to the terminal's width (80 columns when it is unknown): the description goes first (ellipsis, 24 characters at most), then the last line; the state and the age are never cut. No widget is set in print / JSON mode.
+
 ## Blocked: asking the user for a decision
 
 A job's stdin is closed, so a command that needs a human decision cannot ask. A wrapper that must wait for a person prints the marker and **keeps running** (it never exits on it):
@@ -102,7 +116,7 @@ Jobs are **durable**: they live in their own session and process group, write to
 Requires Node ≥ 24 (tests and typecheck run directly on the TypeScript sources — no build step, no dependencies, no `node_modules`).
 
 ```
-index.ts            glue: tools, /monitors, the footer status line (setStatus under one key), session hooks, notice delivery (sendMessage); one runtime per AgentSession, built in the factory
+index.ts            glue: tools, /monitors, the footer status line (setStatus under one key), the monitors widget (setWidget under one key), session hooks, notice delivery (sendMessage); one runtime per AgentSession, built in the factory
 src/policy.ts        pure: constants (deadlines, debounce + max-wait, caps) + watch policy resolution (the quiet part: notifyOn → RegExp in its three spellings `tick` / `/tick/` / `/tick/i` and back to text, untilExit, stallMs)
 src/jobs.ts          pure: the job registry — one record per job (state, exit, last watch policy, watch status, TTL, owner, updatedAt)
 src/task-id.ts       pure: `mon-N` id assignment
@@ -117,11 +131,12 @@ src/stall-timer.ts    pure (timers only, like watch-core): the watch's stall det
 src/watch-core.ts    pure: watch lifecycle shared by command and ws watches (events debounce with max-wait, untilExit, deadline, blocked / stalled notices, final notice with the 15-line tail ring)
 src/registry.ts      pure: attached watches map + the monitor_list and /monitors text (list line, per-job tail)
 src/footer.ts        pure: the footer status line — total running count, per-job outcome, blocked/stalled first, +N more, +N elsewhere for the jobs running outside this session (segments with a tone)
-src/footer-controller.ts  Node: shows the line through an injected sink, refreshes it every second only while a job runs
+src/footer-controller.ts  Node: shows the line through an injected sink, refreshes it every second only while a job runs (the widget: while shown)
+src/widget.ts        pure: the monitors widget — one line per job (id, description, state, age, last line) built to a width; ended jobs linger 5 s; the dropped lines are one counter
 src/job.ts           Node: detached spawn with log file descriptors, process-group kill
 src/bash-job.ts      Node: a started job observed for its whole life — it reads its own two logs (onLine, watch or not), exit listeners, kill, release at shutdown; observeJob: the same for a job another session started
 src/bash-watch.ts    Node: a watch on a bash job = a subscription to the job's lines + watch core (start a job, or attach to a running one)
-src/runtime.ts       Node: the session's jobs + watches; the operations behind the tools (deliver injected); the registry saved on every change, shutdown (detaches), reconcile at session start — its notice scoped to the jobs this session owns (`owner`), list-time liveness (every running job without a handle here is checked when listed, through the reconcile's own recordGone), the TTL timer; the footer's job list, scoped to the session's directory (`sessionCwd()`, injected) plus what this runtime touched
+src/runtime.ts       Node: the session's jobs + watches; the operations behind the tools (deliver injected); the registry saved on every change, shutdown (detaches), reconcile at session start — its notice scoped to the jobs this session owns (`owner`), list-time liveness (every running job without a handle here is checked when listed, through the reconcile's own recordGone), the TTL timer; the footer's job list and the widget's, scoped to the session's directory (`sessionCwd()`, injected) plus what this runtime touched
 src/tail.ts          Node: file tailer (polling; restarts from 0 if the file is deleted or replaced), last-lines read
 test/helpers.ts      the quiet-watch, durable-jobs and footer-scope tests' harness (real processes on the runtime, teardown by pgid) — shared by the test files that start real runtimes, which run in parallel
 test/*.test.ts       node --test on the pure modules, plus real-process tests (≈18 s wall; the quiet-watch tests wait in real time, split over three files; test/durable.test.ts runs two runtimes over one registry directory; test/footer-scope.test.ts runs two sessions in two directories over one registry)
