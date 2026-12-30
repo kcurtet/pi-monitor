@@ -35,6 +35,7 @@ import { formatJobState, formatJobMonitorsLine, formatJobTail, formatMonitorList
 import { formatAttachResult, formatInvalidNotifyOn, formatStarted, formatStopped, MONITOR_LIST_NOTE } from "./results.ts";
 import { readLastLines } from "./tail.ts";
 import { createTaskIdAssigner } from "./task-id.ts";
+import type { WidgetJob, WidgetState } from "./widget.ts";
 import { WatchCore, type WatchCoreOptions } from "./watch-core.ts";
 
 export interface MonitorRuntimeOptions {
@@ -76,6 +77,8 @@ export interface MonitorRuntimeOptions {
 	defaultTimeoutMs?: number;
 	/** Called whenever a job is added (its record exists by then) — the footer starts watching from there. */
 	onJobsChanged?: () => void;
+	/** Called on every job line and on a stalled transition — the widget's last line and state move from there. */
+	onEvent?: () => void;
 	/** Arms a one-shot timer and returns its cancel function (default: an unref'd `setTimeout`). The job TTLs go through it, so a test can fire them. */
 	setTimer?: (callback: () => void, ms: number) => () => void;
 }
@@ -99,6 +102,21 @@ export interface OpResult<T = Record<string, unknown>> {
 	text: string;
 	details: T;
 	isError?: boolean;
+}
+
+/** The widget's state of a job: its blocked flag, the watch's stalled one, and whether a watch is attached at all. */
+function widgetState(job: FooterJob, watched: boolean): WidgetState {
+	if (job.state !== "running") return "ended";
+	if (job.blocked) return "blocked";
+	if (job.stalled) return "stalled";
+	return watched ? "running" : "quiet";
+}
+
+/** How an ended job ended, as the widget prints it after `ended`: `exit 0`, `exit unknown`, `signal TERM`, `killed(stopped)`, `killed(ttl)`. */
+function jobOutcome(state: JobState, exit: JobExit | undefined, killReason: JobKillReason | undefined): string {
+	if (state === "killed") return `killed(${killReason ?? "stopped"})`;
+	if (exit?.signal) return `signal ${exit.signal}`;
+	return `exit ${exit?.code ?? UNKNOWN_EXIT}`;
 }
 
 /** A refusal is told apart by `isError`, never by the shape of its details (see `refusal`). */
@@ -141,6 +159,10 @@ export class MonitorRuntime {
 	private readonly bootAt: number;
 	/** Events already delivered by the watches that ended on a job (the attached watch's are still on its core). */
 	private readonly delivered = new Map<string, number>();
+	/** The last line each job printed (stderr tagged), as the widget shows it: kept after the job ended. */
+	private readonly lastLines = new Map<string, string>();
+	/** Lines the overflow cap dropped over the watches that ended on a job (the attached watch's are still on its core). */
+	private readonly droppedLines = new Map<string, number>();
 	private readonly options: MonitorRuntimeOptions;
 	private readonly nextId: () => string;
 	private readonly policy: PolicyDefaults;
@@ -406,6 +428,28 @@ export class MonitorRuntime {
 	}
 
 	/**
+	 * What the monitors widget shows (`./widget.ts`): the jobs about this
+	 * session — the footer's set: running now, or ended since this runtime
+	 * started, so an end is seen before it leaves — as `WidgetJob`s. The
+	 * state is the strongest fact first: `blocked` (the job's flag), then
+	 * `stalled` (the watch's), then `running` under an attached watch or
+	 * `quiet` without one (deadline, detached, another session's job), then
+	 * `ended` with its outcome. WebSocket watches have no job and no line.
+	 */
+	widgetJobs(): WidgetJob[] {
+		return this.footerJobs().jobs.map((job) => ({
+			id: job.id,
+			description: job.description,
+			state: widgetState(job, this.watches.get(job.id) !== undefined),
+			startedAt: job.startedAt,
+			endedAt: job.endedAt,
+			lastLine: this.lastLines.get(job.id),
+			outcome: job.state === "running" ? undefined : jobOutcome(job.state, job.exit, this.jobs.get(job.id)?.killReason),
+			dropped: (this.droppedLines.get(job.id) ?? 0) + (this.watches.get(job.id)?.bash?.core.events.dropped ?? 0),
+		}));
+	}
+
+	/**
 	 * The stalled flag is the active watch's (a policy, `stallMs` — `./stall-timer.ts`):
 	 * up while that watch has seen `stallMs` of silence, down with the next
 	 * line, gone when the watch ends. A running job with no watch is never stalled.
@@ -571,6 +615,7 @@ export class MonitorRuntime {
 		if (core.kind === "bash") {
 			this.jobs.watchEnded(core.id, watchEndReason(core.endReason ?? "ended"), this.now);
 			this.delivered.set(core.id, (this.delivered.get(core.id) ?? 0) + core.events.eventCount);
+			this.droppedLines.set(core.id, (this.droppedLines.get(core.id) ?? 0) + core.events.dropped);
 			if (!this.shutDown) this.persist();
 		}
 	}
@@ -587,9 +632,13 @@ export class MonitorRuntime {
 	 */
 	private onJobLine(handle: BashJob, id: string, line: string, stream: JobStream): void {
 		if (!line.trim()) return;
-		if (!handle.running) return;
 		const job = this.jobs.get(id);
-		if (!job || job.state !== "running") return;
+		if (!job) return;
+		// The last line first, before the guards: a line read at the exit poll (the handle no longer running) is still the job's last one.
+		this.lastLines.set(id, stream === "stderr" ? `${STDERR_TAG} ${line}` : line);
+		this.options.onEvent?.();
+		if (!handle.running) return;
+		if (job.state !== "running") return;
 		const before = job.blocked.blocked ? job.blocked.question : undefined;
 		const question = feedLine(job.blocked, line);
 		if (question === undefined) {
@@ -622,6 +671,7 @@ export class MonitorRuntime {
 		const job = this.jobs.get(id);
 		if (!job || job.state !== "running") return;
 		this.watches.get(id)?.core.stalled(silentMs);
+		this.options.onEvent?.(); // the widget's state changes: running/quiet → stalled
 	}
 
 	/** monitor_stop on a job: its watch ends silently, then the group is signalled and the job marked killed. */
