@@ -24,7 +24,9 @@
  * While there is something to show, one status line in pi's footer (key
  * `pi-monitor`) summarises the jobs — running count, per-job state, blocked
  * and stalled first; `/monitors` lists them and `/monitors <id>` shows a
- * job's last log lines.
+ * job's last log lines. A widget above the editor (`ctx.ui.setWidget`,
+ * `./src/widget.ts`) shows one line per job: description, state, age and
+ * the last line.
  *
  * Layout: this file is the pi-facing glue (tool registration, the `/monitors`
  * command, the footer status line, the session hooks, notice delivery). Everything else lives in ./src
