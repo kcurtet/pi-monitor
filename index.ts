@@ -151,7 +151,11 @@ export default function monitorExtension(pi: ExtensionAPI) {
 		deliver: (notice) => notify(pi, notice),
 		sessionCwd: () => process.cwd(),
 		owner: () => (sessionId === undefined ? undefined : { sessionId, ...(process.env.HERDR_PANE_ID ? { paneId: process.env.HERDR_PANE_ID } : {}) }),
-		onJobsChanged: () => footer?.refresh(),
+		// Both, not the footer only: the widget's timer runs while it is shown, so a job that never prints a line would never enter it.
+		onJobsChanged: () => {
+			footer?.refresh();
+			widget?.refresh();
+		},
 		onEvent: () => widget?.refresh(),
 	});
 

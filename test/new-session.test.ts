@@ -258,6 +258,22 @@ test("NUT-215: the widget shows a job started here under one key — its line wi
 	assert.ok(s.widgets.at(-1)?.lines === undefined, "the shutdown clears the widget");
 });
 
+test("NUT-215: a job that prints nothing enters the widget at once — `· running Ns` with no last line, from the start's own refresh, not from a line or a tick", { timeout: 20_000 }, async () => {
+	const factory = await loadGlue();
+	const s = fakeSession("sess-silent");
+	try {
+		factory(s.api);
+		await s.start({ type: "session_start", reason: "startup" });
+		const id = (await s.call("monitor", { command: "sleep 4", description: "silent worker", persistent: true })).details.taskId as string;
+		await pgidOf(s, id);
+		const shown = s.widgets.find((w) => w.lines?.some((line) => line.includes(id)));
+		assert.ok(shown, `the widget shows the silent job without waiting for a tick: ${JSON.stringify(s.widgets)}`);
+		assert.deepEqual(shown!.lines, [`● ${id} silent worker · running 0s`]);
+	} finally {
+		await s.shutdown({ type: "session_shutdown", reason: "quit" });
+	}
+});
+
 test("after /new the TTL timer is armed by the new session: a job started there with a TTL is killed at it and recorded killed(ttl) on disk", { timeout: 20_000 }, async (t) => {
 	const { a, b } = await newSession(await loadGlue());
 	try {
