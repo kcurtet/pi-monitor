@@ -55,12 +55,9 @@ export function widgetWidth(columns: number | undefined): number {
 const SEPARATOR = " · ";
 const STATE_ORDER: Record<WidgetState, number> = { blocked: 0, stalled: 1, running: 2, quiet: 3, ended: 4 };
 
-/** At most `max` characters, the last one `…` when cut. */
-export function cut(text: string, max: number): string {
-	const flat = text.replace(/\s+/g, " ").trim();
-	const chars = Array.from(flat);
-	if (max < 1) return "";
-	return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : flat;
+/** At most `max` characters, the last one `…` when cut — the footer's `shortDescription` (nothing at all under one character of room). */
+function cut(text: string, max: number): string {
+	return max < 1 ? "" : shortDescription(text, max);
 }
 
 /** The state and the age: `running 1m 05s`; for an ended job `ended exit 0 · ran 12s`. */
