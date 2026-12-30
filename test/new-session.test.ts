@@ -253,7 +253,7 @@ test("NUT-215: the widget shows a job started here under one key — its line wi
 		await waitFor(() => s.widgets.at(-1)?.lines?.some((line) => line.includes("ended")), "the widget reads ended");
 		assert.match(s.widgets.at(-1)!.lines![0], new RegExp(`^● ${id} clock on builder A · ended exit 0 · ran \\d+s · tick-1$`));
 	} finally {
-		await s.shutdown({ type: "session_shutdown", reason: "exit" });
+		await s.shutdown({ type: "session_shutdown", reason: "quit" });
 	}
 	assert.ok(s.widgets.at(-1)?.lines === undefined, "the shutdown clears the widget");
 });

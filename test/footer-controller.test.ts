@@ -181,7 +181,7 @@ test("AC (a) again: when the last job leaves the source, refresh() clears the st
 
 test("the sink receives the whole line, so the glue can colour each segment with its tone", () => {
 	const seen: FooterLine[] = [];
-	const c = new FooterController({
+	const c = new FooterController<FooterLine>({
 		render: () => ({ text: "monitor 1 running · ⛔ mon-1 x 0s", segments: [{ text: "monitor 1 running", tone: "dim" }, { text: " · ⛔ mon-1 x 0s", tone: "error" }], tone: "error", running: 1 }),
 		sink: { set: (line) => seen.push(line), clear: () => {} },
 	});

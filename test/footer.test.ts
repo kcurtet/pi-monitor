@@ -180,7 +180,7 @@ test("AC (h) glue + README: one status key, painted per segment with the theme, 
 	assert.match(glue, /const \{ jobs, elsewhere \} = runtime\.footerJobs\(\);\s*return formatFooter\(jobs, Date\.now\(\), \{ elsewhere \}\);/, "the runtime scopes the line; the rest is collapsed");
 	assert.match(glue, /pi\.on\("session_start", async \(_event, ctx\) => \{\s*footer\?\.stop\(\);\s*footer = undefined;/, "started at session start");
 	assert.match(glue, /if \(!ctx\.hasUI\) return;[^\n]*\n[\s\S]*?footer = new FooterController\(/, "the controller is created only where there is a footer (the registry reconcile of #8 runs before that guard, in every mode)");
-	assert.match(glue, /pi\.on\("session_shutdown", async \(\) => \{\s*footer\?\.stop\(\);\s*footer = undefined;\s*runtime\.shutdown\(\);/);
+	assert.match(glue, /pi\.on\("session_shutdown", async \(\) => \{\s*footer\?\.stop\(\);\s*footer = undefined;\s*widget\?\.stop\(\);\s*widget = undefined;\s*runtime\.shutdown\(\);/);
 	assert.match(glue, /ctx\.ui\.notify\(id \? runtime\.detail\(id\)\.text : text, "info"\)/);
 	assert.ok(!/for \(const line of lines\) ctx\.ui\.notify/.test(glue), "one message: consecutive notifies collapse into the last line (pi's showStatus)");
 
