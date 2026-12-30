@@ -190,3 +190,26 @@ test("the sink receives the whole line, so the glue can colour each segment with
 	assert.deepEqual(seen.map((l) => l.segments.map((s) => s.tone as FooterTone)), [["dim", "error"]]);
 	assert.deepEqual(seen[0].text, "monitor 1 running · ⛔ mon-1 x 0s");
 });
+
+test("any line shape with a `running` count, and a timer of its own rule: the widget ticks while an ended job lingers (running 0) and stops when nothing is shown", async () => {
+	type WidgetLine = { lines: string[]; running: number };
+	const calls: string[] = [];
+	let renders = 0;
+	let shown: WidgetLine | undefined = { lines: ["● mon-1 build · ended exit 0 · ran 12s"], running: 0 };
+	const c = new FooterController<WidgetLine>({
+		render: () => (renders++, shown),
+		sink: { set: (line) => calls.push(`set ${line.lines.join(" | ")}`), clear: () => calls.push("clear") },
+		intervalMs: 10,
+		needsTimer: () => true, // a shown widget always has something that moves: an age, or an ended job about to leave
+	});
+	c.start();
+	assert.deepEqual(calls, ["set ● mon-1 build · ended exit 0 · ran 12s"]);
+	await until(() => renders >= 4, "the ticks while nothing runs");
+	shown = undefined;
+	c.refresh();
+	assert.deepEqual(calls.at(-1), "clear");
+	const before = renders;
+	await sleep(80);
+	assert.equal(renders, before, "nothing shown: the timer is gone");
+	c.stop();
+});

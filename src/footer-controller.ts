@@ -11,29 +11,36 @@
 import type { FooterLine } from "./footer.ts";
 
 /** What the glue provides: the status API of pi, without pi. */
-export interface FooterSink {
+export interface FooterSink<Line = FooterLine> {
 	/** Show the line (under the extension's one status key). */
-	set(line: FooterLine): void;
+	set(line: Line): void;
 	/** Clear the status. */
 	clear(): void;
 }
 
-export interface FooterControllerOptions {
+/** A line the controller can time: the footer's, or the widget's (`./widget.ts`) — anything with a `running` count. */
+export interface TimedLine {
+	running: number;
+}
+
+export interface FooterControllerOptions<Line extends TimedLine = FooterLine> {
 	/** The line right now; undefined when there is nothing to show. */
-	render: () => FooterLine | undefined;
-	sink: FooterSink;
+	render: () => Line | undefined;
+	sink: FooterSink<Line>;
 	/** Refresh period while a job runs (default 1 s, the spec's "every second"). */
 	intervalMs?: number;
+	/** Whether a shown line needs the interval (default: while `running > 0`). The widget ticks while shown: an ended job leaves on its own after the linger. */
+	needsTimer?: (line: Line) => boolean;
 }
 
 export const FOOTER_INTERVAL_MS = 1_000;
 
-export class FooterController {
-	private readonly options: FooterControllerOptions;
+export class FooterController<Line extends TimedLine = FooterLine> {
+	private readonly options: FooterControllerOptions<Line>;
 	private timer?: ReturnType<typeof setInterval>;
 	private shown = false;
 
-	constructor(options: FooterControllerOptions) {
+	constructor(options: FooterControllerOptions<Line>) {
 		this.options = options;
 	}
 
@@ -60,7 +67,7 @@ export class FooterController {
 		}
 		this.shown = true;
 		this.options.sink.set(line);
-		if (line.running > 0) this.startTimer();
+		if (this.options.needsTimer?.(line) ?? line.running > 0) this.startTimer();
 		else this.stopTimer();
 	}
 
