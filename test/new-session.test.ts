@@ -96,6 +96,8 @@ interface FakeSession {
 	messages: Sent[];
 	/** Every `ctx.ui.setStatus` call, in order: the key and the text (undefined = cleared). */
 	statuses: { key: string; text: string | undefined }[];
+	/** Every `ctx.ui.setWidget` call, in order: the key and the lines (undefined = cleared). */
+	widgets: { key: string; lines: string[] | undefined }[];
 	notifications: { text: string; type: string | undefined }[];
 	start(event: SessionStartEvent): Promise<void>;
 	shutdown(event?: SessionShutdownEvent): Promise<void>;
@@ -108,6 +110,7 @@ function fakeSession(sessionId: string): FakeSession {
 	const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
 	const messages: Sent[] = [];
 	const statuses: FakeSession["statuses"] = [];
+	const widgets: FakeSession["widgets"] = [];
 	const notifications: FakeSession["notifications"] = [];
 	const ctx = {
 		hasUI: true,
@@ -116,6 +119,9 @@ function fakeSession(sessionId: string): FakeSession {
 		ui: {
 			setStatus(key: string, text: string | undefined) {
 				statuses.push({ key, text });
+			},
+			setWidget(key: string, lines: string[] | undefined) {
+				widgets.push({ key, lines });
 			},
 			notify(text: string, type?: string) {
 				notifications.push({ text, type });
@@ -147,6 +153,7 @@ function fakeSession(sessionId: string): FakeSession {
 		handlers,
 		messages,
 		statuses,
+		widgets,
 		notifications,
 		start: (event) => fire("session_start", event),
 		shutdown: (event = { type: "session_shutdown", reason: "new" }) => fire("session_shutdown", event),
@@ -225,6 +232,30 @@ test("after /new the new session's runtime is live: a job started there reaches 
 		await b.shutdown();
 		await a.shutdown();
 	}
+});
+
+test("NUT-215: the widget shows a job started here under one key — its line with description, state and the last event line, updated as lines arrive; `ended` once it exits; cleared at the session's shutdown; nothing set with no job", { timeout: 20_000 }, async () => {
+	const factory = await loadGlue();
+	const s = fakeSession("sess-w");
+	try {
+		factory(s.api);
+		await s.start({ type: "session_start", reason: "startup" });
+		assert.equal(s.widgets.length, 0, "no job: no widget call at all (no empty box)");
+		const id = (await s.call("monitor", { command: "echo tick-1; sleep 2", description: "clock on builder A", persistent: true })).details.taskId as string;
+		await pgidOf(s, id);
+		await waitFor(() => s.widgets.some((w) => w.lines?.some((line) => line.endsWith("· tick-1"))), `the widget line carries the last event: ${JSON.stringify(s.widgets.at(-1))}`);
+		const lines = s.widgets.at(-1)!.lines!;
+		assert.equal(s.widgets.at(-1)!.key, "pi-monitor-widget");
+		assert.equal(lines.length, 1);
+		assert.match(lines[0], new RegExp(`^● ${id} clock on builder A · running \\d+s · tick-1$`));
+		const exit = () => s.messages.find((sent) => sent.message.customType === "monitor-event" && (sent.message.details as { taskId?: string; isFinal?: boolean } | undefined)?.taskId === id && (sent.message.details as { isFinal?: boolean })?.isFinal === true);
+		await waitFor(exit, "the exit notice");
+		await waitFor(() => s.widgets.at(-1)?.lines?.some((line) => line.includes("ended")), "the widget reads ended");
+		assert.match(s.widgets.at(-1)!.lines![0], new RegExp(`^● ${id} clock on builder A · ended exit 0 · ran \\d+s · tick-1$`));
+	} finally {
+		await s.shutdown({ type: "session_shutdown", reason: "exit" });
+	}
+	assert.ok(s.widgets.at(-1)?.lines === undefined, "the shutdown clears the widget");
 });
 
 test("after /new the TTL timer is armed by the new session: a job started there with a TTL is killed at it and recorded killed(ttl) on disk", { timeout: 20_000 }, async (t) => {

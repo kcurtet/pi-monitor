@@ -96,6 +96,19 @@ function jobLine(job: WidgetJob, now: number, width: number): string {
 	return `${line}${SEPARATOR}${cut(job.lastLine, left)}`;
 }
 
+/** What the controller drives (`./footer-controller.ts`, any line with a `running` count): the widget's lines, and how many jobs run now. */
+export interface WidgetLine {
+	lines: string[];
+	running: number;
+}
+
+/** The widget's lines as the controller takes them: undefined when there is nothing to show. */
+export function widgetLine(jobs: readonly WidgetJob[], now: number, width: number): WidgetLine | undefined {
+	const lines = renderWidget(jobs, now, width);
+	if (lines.length === 0) return undefined;
+	return { lines, running: jobs.filter((job) => job.state !== "ended").length };
+}
+
 /** A line that would still exceed the width (an id or a state longer than the width leaves no room even for a one-character description): cut as a last resort. */
 function cutTo(line: string, width: number): string {
 	return Array.from(line).length > width ? cut(line, width) : line;

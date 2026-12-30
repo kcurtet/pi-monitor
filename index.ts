@@ -52,6 +52,7 @@ import { MONITOR_ATTACH_DESCRIPTION, MONITOR_DESCRIPTION, MONITOR_GUIDELINES, NO
 import { MonitorRuntime } from "./src/runtime.ts";
 import type { OpResult } from "./src/runtime.ts";
 import type { Notice } from "./src/watch-core.ts";
+import { widgetLine, WIDGET_KEY, type WidgetLine } from "./src/widget.ts";
 
 /** The one key the footer status line is set under (every extension shares the footer's status line). */
 const STATUS_KEY = "pi-monitor";
@@ -138,6 +139,8 @@ const MonitorStopParams = Type.Object(
  */
 export default function monitorExtension(pi: ExtensionAPI) {
 	let footer: FooterController | undefined;
+	/** The monitors widget (NUT-215): one line per job above the editor, on the footer controller's tick. */
+	let widget: FooterController<WidgetLine> | undefined;
 	/** The pi session this AgentSession is (`ctx.sessionManager.getSessionId()`, read at every `session_start`): the owner of every job started here. Undefined until then. */
 	let sessionId: string | undefined;
 	// Who starts a job here (NUT-186): the session — the key, the one whose next start is told about the job — and, as a label for
@@ -147,6 +150,7 @@ export default function monitorExtension(pi: ExtensionAPI) {
 		sessionCwd: () => process.cwd(),
 		owner: () => (sessionId === undefined ? undefined : { sessionId, ...(process.env.HERDR_PANE_ID ? { paneId: process.env.HERDR_PANE_ID } : {}) }),
 		onJobsChanged: () => footer?.refresh(),
+		onEvent: () => widget?.refresh(),
 	});
 
 	pi.registerTool({
@@ -204,6 +208,8 @@ export default function monitorExtension(pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		footer?.stop();
 		footer = undefined;
+		widget?.stop();
+		widget = undefined;
 		sessionId = ctx.sessionManager.getSessionId(); // every reason alike: /reload fires it again on the same session, /new on a new one
 		// Durable jobs (spec R3): reconcile the registry file, then — only when there is something to list — one
 		// informational message about this session's own jobs (NUT-186): the ones still running and the ones that ended since its last shutdown.
@@ -236,6 +242,17 @@ export default function monitorExtension(pi: ExtensionAPI) {
 			},
 		});
 		footer.start(); // no jobs → nothing set, no timer (AC a)
+		// The widget (NUT-215): every job of the footer's set as its own line, cut to the terminal's width (80 when unknown) so nothing wraps;
+		// it ticks while shown, so an ended job is seen `ended` and leaves after its linger without a job running.
+		widget = new FooterController<WidgetLine>({
+			render: () => widgetLine(runtime.widgetJobs(), Date.now(), process.stdout.columns ?? 80),
+			needsTimer: () => true,
+			sink: {
+				set: (line) => ctx.ui.setWidget(WIDGET_KEY, line.lines),
+				clear: () => ctx.ui.setWidget(WIDGET_KEY, undefined),
+			},
+		});
+		widget.start();
 	});
 
 	// This session's runtime goes with it: watches detached, TTL timers cancelled, nothing killed; the next
@@ -243,6 +260,8 @@ export default function monitorExtension(pi: ExtensionAPI) {
 	pi.on("session_shutdown", async () => {
 		footer?.stop();
 		footer = undefined;
+		widget?.stop();
+		widget = undefined;
 		runtime.shutdown();
 	});
 }
