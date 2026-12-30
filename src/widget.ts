@@ -44,6 +44,14 @@ export const WIDGET_DESCRIPTION_CHARS = 24;
 /** How long an ended job stays in the widget as `ended` before it leaves. */
 export const WIDGET_ENDED_LINGER_MS = 5_000;
 
+/** pi's own padding around a `string[]` widget: one column a side (`Text(line, paddingX = 1)` in pi's interactive mode), so the lines are built to `columns − 2`. */
+export const WIDGET_PADDING = 2;
+
+/** The width the lines are built to for a terminal of `columns` columns (80 when unknown): the content width under pi's padding. */
+export function widgetWidth(columns: number | undefined): number {
+	return (columns ?? 80) - WIDGET_PADDING;
+}
+
 const SEPARATOR = " · ";
 const STATE_ORDER: Record<WidgetState, number> = { blocked: 0, stalled: 1, running: 2, quiet: 3, ended: 4 };
 

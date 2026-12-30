@@ -54,7 +54,7 @@ import { MONITOR_ATTACH_DESCRIPTION, MONITOR_DESCRIPTION, MONITOR_GUIDELINES, NO
 import { MonitorRuntime } from "./src/runtime.ts";
 import type { OpResult } from "./src/runtime.ts";
 import type { Notice } from "./src/watch-core.ts";
-import { widgetLine, WIDGET_KEY, type WidgetLine } from "./src/widget.ts";
+import { widgetLine, widgetWidth, WIDGET_KEY, type WidgetLine } from "./src/widget.ts";
 
 /** The one key the footer status line is set under (every extension shares the footer's status line). */
 const STATUS_KEY = "pi-monitor";
@@ -248,10 +248,10 @@ export default function monitorExtension(pi: ExtensionAPI) {
 			},
 		});
 		footer.start(); // no jobs → nothing set, no timer (AC a)
-		// The widget (NUT-215): every job of the footer's set as its own line, cut to the terminal's width (80 when unknown) so nothing wraps;
+		// The widget (NUT-215): every job of the footer's set as its own line, cut to the terminal's width less pi's own padding (widgetWidth: 80 − 2 when unknown) so nothing wraps;
 		// it ticks while shown, so an ended job is seen `ended` and leaves after its linger without a job running.
 		widget = new FooterController<WidgetLine>({
-			render: () => widgetLine(runtime.widgetJobs(), Date.now(), process.stdout.columns ?? 80),
+			render: () => widgetLine(runtime.widgetJobs(), Date.now(), widgetWidth(process.stdout.columns)),
 			needsTimer: () => true,
 			sink: {
 				set: (line) => ctx.ui.setWidget(WIDGET_KEY, line.lines),

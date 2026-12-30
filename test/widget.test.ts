@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { renderWidget, WIDGET_DESCRIPTION_CHARS, WIDGET_ENDED_LINGER_MS, WIDGET_KEY } from "../src/widget.ts";
+import { renderWidget, widgetWidth, WIDGET_DESCRIPTION_CHARS, WIDGET_ENDED_LINGER_MS, WIDGET_KEY } from "../src/widget.ts";
 import type { WidgetJob } from "../src/widget.ts";
 
 /**
@@ -41,11 +41,13 @@ test("state: ended clean and ended failed — `ended` with the outcome and the a
 	assert.deepEqual(renderWidget([job("mon-2", { state: "ended", endedAt: at, outcome: "exit 1" })], at + WIDGET_ENDED_LINGER_MS, 80), ["● mon-2 job mon-2 · ended exit 1 · ran 12s"]);
 });
 
-test("AC (c): at 80 columns nothing wraps — the description is cut with an ellipsis, the state never", () => {
-	const lines = renderWidget([job("mon-1", { description: "a very long description that goes on and on and on", lastLine: "x".repeat(200) })], T0 + 3 * S, 80);
+test("AC (c): pi pads each widget line by one column a side, so at 80 terminal columns the content is built to 78 and nothing wraps — the description is cut with an ellipsis, the state never", () => {
+	assert.equal(widgetWidth(80), 78, "pi's Text(line, paddingX = 1): columns − 2");
+	assert.equal(widgetWidth(undefined), 78, "an unknown width is 80 columns, less the padding");
+	const lines = renderWidget([job("mon-1", { description: "a very long description that goes on and on and on", lastLine: "x".repeat(200) })], T0 + 3 * S, widgetWidth(80));
 	assert.equal(lines.length, 1);
 	const [line] = lines;
-	assert.ok(Array.from(line).length <= 80, `at most 80 columns, got ${Array.from(line).length}`);
+	assert.ok(Array.from(line).length <= 78, `at most 78 columns of content, got ${Array.from(line).length}`);
 	assert.match(line, /^● mon-1 a very long description… · running 3s · x+…$/);
 	const description = /^● mon-1 (.+?) · running 3s/.exec(line)![1];
 	assert.equal(Array.from(description).length, WIDGET_DESCRIPTION_CHARS, "the description is cut to its bound, the last character an ellipsis");
