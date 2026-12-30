@@ -46,6 +46,16 @@ test("a blocked job reads blocked, a stalled one stalled — the job-level flag 
 	assert.equal(widgetJob(h, "mon-1")!.lastLine, "::monitor-blocked:: Deploy to prod? [y/n]");
 });
 
+test("a blocked raise refreshes the widget after the flag is up: the onEvent call that follows the marker line renders `blocked`, not the state before it", { timeout: 20_000 }, async () => {
+	const states: string[] = [];
+	const h = harness({ onEvent: () => states.push(widgetJob(h)?.state ?? "none") });
+	h.start("echo ready; sleep 1; echo '::monitor-blocked:: Ship it? [y/n]'; sleep 30", { description: "deploy" });
+	await waitFor(() => widgetJob(h)?.state === "blocked", "the blocked state");
+	await sleep(100);
+	assert.ok(states.includes("blocked"), `an onEvent call renders the raise: ${states.join(",")}`);
+	assert.equal(states.at(-1), "blocked");
+});
+
 test("ended: a clean exit, a failed exit and a stop each read ended with their outcome", { timeout: 20_000 }, async () => {
 	const h = harness();
 	h.start("echo bye", { description: "clean" }); // mon-1

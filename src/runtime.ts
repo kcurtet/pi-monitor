@@ -642,10 +642,14 @@ export class MonitorRuntime {
 		const before = job.blocked.blocked ? job.blocked.question : undefined;
 		const question = feedLine(job.blocked, line);
 		if (question === undefined) {
-			if (before !== undefined) this.blockedChanged(id); // lowered: a transition of the job's flag, persisted like a raise
+			if (before !== undefined) {
+				this.blockedChanged(id); // lowered: a transition of the job's flag, persisted like a raise
+				this.options.onEvent?.();
+			}
 			return;
 		}
 		this.blockedChanged(id);
+		this.options.onEvent?.(); // after the raise: the widget renders `blocked`, not the state the line found
 		this.watches.get(id)?.core.blocked(question, stream === "stderr" ? `${STDERR_TAG} ${line}` : line);
 	}
 
