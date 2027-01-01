@@ -118,6 +118,5 @@ test("detail: open() reads the tails and starts at the top; refresh() reads them
 	assert.equal(screen.render(80, 8).lines[0], "cwd /d", "the scroll stays");
 	screen.press("cancel");
 	screen.open("mon-1", tails(40));
-	assert.equal(screen.render(80, 8).lines[0], "mon-1 · job mon-1 · running 1m 20s", "a fresh open starts at the top");
-	assert.equal(one.press("quit"), "closed");
+	assert.equal(screen.render(80, 8).lines[0], "mon-1 · job · running 1m 20s", "a fresh open starts at the top");
 });

@@ -194,10 +194,9 @@ export class MonitorsScreen {
 	private lastRows = 20;
 
 	/** The job lines with the cursor prefix, scrolled so the cursor is in the window (the window never leaves the footer out). */
-	private listLines(width: number, rows?: number): string[] {
+	private listLines(width: number, rows: number): string[] {
 		if (this.jobs.length === 0) return ["No monitors.", LIST_FOOTER];
 		const lines = this.jobs.map((job, i) => `${i === this.index ? "> " : "  "}${explorerLine(job, this.now, width - 2)}`);
-		if (rows === undefined) return [...lines, LIST_FOOTER];
 		const window = rows - 1;
 		if (this.index < this.listTop) this.listTop = this.index;
 		if (this.index >= this.listTop + window) this.listTop = this.index - window + 1;
