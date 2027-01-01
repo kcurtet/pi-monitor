@@ -85,9 +85,6 @@ function explorerKey(data: string, keybindings: { matches(data: string, action: 
 	return undefined;
 }
 
-/** The footer line of either screen, painted dim. */
-const isFooterLine = (line: string) => / · esc (close|back)$/.test(line);
-
 /**
  * The `/monitors` explorer (NUT-240, `./src/monitors-screen.ts`): one custom
  * component with a list and a detail screen, created per call, reported
@@ -106,8 +103,9 @@ async function showExplorer(ctx: ExtensionCommandContext, screen: MonitorsScreen
 				render(width: number) {
 					const rows = explorerRows(tui.terminal.rows, widgetLines());
 					if (cached && cached.width === width && cached.rows === rows) return cached.lines;
-					const paint = (line: string) => truncateToWidth(isFooterLine(line) ? theme.fg("dim", line) : line, width);
-					cached = { width, rows, lines: screen.render(width, rows).lines.map(paint) };
+					const { lines, footerLine } = screen.render(width, rows);
+					const paint = (line: string, index: number) => truncateToWidth(index === footerLine ? theme.fg("dim", line) : line, width);
+					cached = { width, rows, lines: lines.map(paint) };
 					return cached.lines;
 				},
 				handleInput(data: string) {

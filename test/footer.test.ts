@@ -182,7 +182,6 @@ test("AC (h) glue + README: one status key, painted per segment with the theme, 
 	assert.match(glue, /if \(!ctx\.hasUI\) return;[^\n]*\n[\s\S]*?footer = new FooterController\(/, "the controller is created only where there is a footer (the registry reconcile of #8 runs before that guard, in every mode)");
 	assert.match(glue, /pi\.on\("session_shutdown", async \(\) => \{\s*footer\?\.stop\(\);\s*footer = undefined;\s*widget\?\.stop\(\);\s*widget = undefined;\s*runtime\.shutdown\(\);/);
 	assert.match(glue, /if \(!ctx\.hasUI \|\| ctx\.mode !== "tui"\) \{\s*const lines = runtime\.lines\(\);\s*ctx\.ui\.notify\(id \? runtime\.detail\(id\)\.text : lines\.length > 0 \? lines\.join\("\\n"\) : NO_MONITORS_TEXT, "info"\);/, "without the TUI: today's one message, unchanged (NUT-240)");
-	assert.match(glue, /\{ blocked: \{ kind: "question", message: "monitors" \} \}/, "the explorer reports pi as blocked on a question while open (NUT-240)");
 	assert.ok(!/for \(const line of lines\) ctx\.ui\.notify/.test(glue), "one message: consecutive notifies collapse into the last line (pi's showStatus)");
 
 	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");

@@ -116,10 +116,10 @@ export class MonitorsScreen {
 		this.jobs = liveFirst(jobs).slice(0, MONITORS_LIST_CAP);
 	}
 
-	/** What the glue draws: the screen's lines, cut to `width`, at most `rows` of them with the footer line last. */
-	render(width: number, rows: number): { lines: string[] } {
+	/** What the glue draws: the screen's lines, cut to `width`, at most `rows` of them, and `footerLine` — the index of the key hints line, painted its own way by the glue. */
+	render(width: number, rows: number): { lines: string[]; footerLine: number } {
 		const body = this.screen === "list" ? this.listLines(width, rows) : this.detailLines(width, rows);
-		return { lines: body.map((line) => cutTo(line, width)) };
+		return { lines: body.map((line) => cutTo(line, width)), footerLine: body.length - 1 };
 	}
 
 	/**

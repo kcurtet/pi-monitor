@@ -42,7 +42,7 @@ interface Shown {
 	done(result: unknown): void;
 }
 
-function fakeSession(hasUI = true) {
+function fakeSession(hasUI = true, mode = "tui") {
 	const tools = new Map<string, { execute: (...args: unknown[]) => Promise<{ content: unknown; details: unknown }> }>();
 	const notifications: { text: string; type: string | undefined }[] = [];
 	const shown: Shown[] = [];
@@ -50,7 +50,7 @@ function fakeSession(hasUI = true) {
 	const rows = { value: 24 };
 	const ctx = {
 		hasUI,
-		mode: hasUI ? "tui" : "print",
+		mode,
 		sessionManager: { getSessionId: () => "session-explorer" },
 		ui: {
 			setStatus() {},
@@ -63,7 +63,7 @@ function fakeSession(hasUI = true) {
 			theme: { fg: (tone: string, text: string) => `<${tone}>${text}</>` },
 			custom: async (factory: (...args: unknown[]) => Component, options?: Shown["options"]) => {
 				const keybindings: Keybindings = { matches: (data, action) => data === action };
-				const component = factory({ requestRender() {}, terminal: { get rows() { return rows.value; }, get columns() { return 80; } } }, { fg: (tone: string, text: string) => text }, keybindings, () => {}) as Component;
+				const component = factory({ requestRender() {}, terminal: { get rows() { return rows.value; }, get columns() { return 80; } } }, { fg: (tone: string, text: string) => `<${tone}>${text}</>` }, keybindings, () => {}) as Component;
 				shown.push({ component, options, keybindings, done: () => {} });
 				return undefined;
 			},
@@ -143,11 +143,12 @@ test("the list opens blocked on `monitors`, enter shows the detail, escape goes 
 	assert.deepEqual(options?.blocked, { kind: "question", message: "monitors" });
 	const list = component.render(80);
 	assert.match(list[0], /^> ● mon-1 clock · \d+s$/);
-	assert.equal(list.at(-1), "↑↓ move · enter open · esc close");
+	assert.equal(list.at(-1), "<dim>↑↓ move · enter open · esc close</>", "the footer line alone is painted, dim");
 	for (const line of list) assert.doesNotMatch(line, /\[bash\]|watch |events|\.log/, `nothing else on a line: ${line}`);
 	component.handleInput(KEYS.enter);
 	const detail = component.render(80);
-	assert.equal(detail[0], "mon-1 · clock · running 0s");
+	assert.equal(detail[0], "mon-1 · clock · running 0s", "the job lines carry no colour");
+	assert.equal(detail.at(-1), "<dim>↑↓ pgup/pgdn scroll · esc back</>");
 	assert.match(detail[1], /^cwd \/|^cwd ~/);
 	assert.ok(detail.includes("stdout"), "the stdout title");
 	assert.ok(detail.includes("hello"), "the tail");
@@ -179,6 +180,18 @@ test("no UI (print / JSON) → today's text, unchanged, and no component", { tim
 	assert.match(session.notifications[0].text, /^- mon-1 \[bash\] clock — .* · \d+ events · /);
 });
 
+test("rpc mode with a UI (hasUI true) takes the text path too: only mode tui opens the explorer", { timeout: 20_000 }, async () => {
+	const factory = await load();
+	const session = fakeSession(true, "rpc");
+	factory(session.api);
+	const started = await session.call("monitor", { command: "echo hi; sleep 30", description: "clock" });
+	pgids.push(started.details.pgid);
+	await new Promise((r) => setTimeout(r, 300));
+	await session.monitors();
+	assert.equal(session.shown.length, 0);
+	assert.match(session.notifications[0].text, /^- mon-1 \[bash\] clock — /);
+});
+
 test("a short terminal: the widget's lines above are taken from the explorer's rows, and the footer line stays visible (12 rows, 5 live jobs)", { timeout: 20_000 }, async () => {
 	const factory = await load();
 	const session = fakeSession();
@@ -196,10 +209,10 @@ test("a short terminal: the widget's lines above are taken from the explorer's r
 	const lines = () => component.render(80);
 	assert.equal(lines().length, 3, "16 rows − pi's 8 − the widget's 5 = 3: two job lines and the footer");
 	assert.match(lines()[0], /^> ● mon-\d job \d · /);
-	assert.equal(lines().at(-1), "↑↓ move · enter open · esc close", "the footer line is never clipped");
+	assert.equal(lines().at(-1), "<dim>↑↓ move · enter open · esc close</>", "the footer line is never clipped");
 	for (let i = 0; i < 4; i++) component.handleInput(KEYS.down);
 	assert.match(lines()[1], /^> ● mon-\d job 5 · /, "the cursor reached the last job inside the window");
-	assert.equal(lines().at(-1), "↑↓ move · enter open · esc close");
+	assert.equal(lines().at(-1), "<dim>↑↓ move · enter open · esc close</>");
 });
 
 test("enter on the detail refreshes its tails (read again, no live follow)", { timeout: 20_000 }, async () => {
@@ -239,6 +252,7 @@ test("the detail scrolls when it does not fit: down a line, page down a page, ba
 	component.handleInput(KEYS.down);
 	assert.notEqual(visible(), top);
 	assert.match(component.render(80).at(-1)!, /scroll · esc back/);
+
 	const afterLine = visible();
 	component.handleInput(KEYS.pageDown);
 	assert.notEqual(visible(), afterLine, "a page moves further than a line");
