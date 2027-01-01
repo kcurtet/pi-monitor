@@ -52,17 +52,41 @@ export function widgetWidth(columns: number | undefined): number {
 	return (columns ?? 80) - WIDGET_PADDING;
 }
 
-const SEPARATOR = " · ";
-const STATE_ORDER: Record<WidgetState, number> = { blocked: 0, stalled: 1, running: 2, quiet: 3, ended: 4 };
+/** The separator between a line's segments (the explorer's lines use it too). */
+export const SEPARATOR = " · ";
+
+/** The states, strongest first on a list (the `/monitors` explorer orders by it too). */
+export const STATE_ORDER: Record<WidgetState, number> = { blocked: 0, stalled: 1, running: 2, quiet: 3, ended: 4 };
+
+/**
+ * The jobs in list order: the live ones first — blocked, then stalled, then
+ * the running, then the quiet, each group by start time — then the ended,
+ * newest end first. (`./monitors-screen.ts` lists the registry this way.)
+ */
+export function liveFirst<T extends WidgetJob>(jobs: readonly T[]): T[] {
+	const live = jobs.filter((job) => job.state !== "ended").sort((a, b) => STATE_ORDER[a.state] - STATE_ORDER[b.state] || a.startedAt - b.startedAt);
+	const ended = jobs.filter((job) => job.state === "ended").sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0));
+	return [...live, ...ended];
+}
 
 /** At most `max` characters, the last one `…` when cut — the footer's `shortDescription` (nothing at all under one character of room). */
 function cut(text: string, max: number): string {
 	return max < 1 ? "" : shortDescription(text, max);
 }
 
+/** How an ended job ended: `exit 0`, `killed(ttl)`, `signal TERM` (the outcome the runtime recorded, `exit unknown` when none). */
+export function jobOutcome(job: WidgetJob): string {
+	return job.outcome ?? "exit unknown";
+}
+
+/** How long a job ran: from its start to its end (`12s`). */
+export function jobDuration(job: WidgetJob, now: number): string {
+	return formatElapsed((job.endedAt ?? now) - job.startedAt);
+}
+
 /** The state and the age: `running 1m 05s`; for an ended job `ended exit 0 · ran 12s`. */
-function stateSegment(job: WidgetJob, now: number): string {
-	if (job.state === "ended") return `ended ${job.outcome ?? "exit unknown"} · ran ${formatElapsed((job.endedAt ?? now) - job.startedAt)}`;
+export function stateSegment(job: WidgetJob, now: number): string {
+	if (job.state === "ended") return `ended ${jobOutcome(job)}${SEPARATOR}ran ${jobDuration(job, now)}`;
 	return `${job.state} ${formatElapsed(now - job.startedAt)}`;
 }
 
@@ -75,7 +99,7 @@ function stateSegment(job: WidgetJob, now: number): string {
 export function renderWidget(jobs: readonly WidgetJob[], now: number, width: number): string[] {
 	const live = jobs.filter((job) => job.state !== "ended" || (job.endedAt ?? 0) + WIDGET_ENDED_LINGER_MS >= now);
 	if (live.length === 0) return [];
-	const ordered = [...live].sort((a, b) => STATE_ORDER[a.state] - STATE_ORDER[b.state] || a.startedAt - b.startedAt);
+	const ordered = liveFirst(live);
 	const lines = ordered.map((job) => jobLine(job, now, width));
 	const dropped = live.reduce((sum, job) => sum + job.dropped, 0);
 	if (dropped > 0) lines.push(`+${dropped} dropped (overflow)`);
@@ -114,7 +138,7 @@ export function widgetLine(jobs: readonly WidgetJob[], now: number, width: numbe
 	return { lines, running: jobs.filter((job) => job.state !== "ended").length };
 }
 
-/** A line that would still exceed the width (an id or a state longer than the width leaves no room even for a one-character description): cut as a last resort. */
-function cutTo(line: string, width: number): string {
+/** A line that would still exceed the width (an id or a state longer than the width leaves no room even for a one-character description): cut as a last resort. The `/monitors` explorer cuts its lines with it too (`./monitors-screen.ts`). */
+export function cutTo(line: string, width: number): string {
 	return Array.from(line).length > width ? cut(line, width) : line;
 }

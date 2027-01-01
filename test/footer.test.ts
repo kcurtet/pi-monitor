@@ -170,7 +170,7 @@ test("scoped: an outcome of this session stays listed next to the count; a block
 	assert.equal(blocked.segments.at(-1)?.tone, "dim");
 });
 
-test("AC (h) glue + README: one status key, painted per segment with the theme, started at session_start (UI modes only), stopped at session_shutdown; /monitors is one multi-line message; README documents both", () => {
+test("AC (h) glue + README: one status key, painted per segment with the theme, started at session_start (UI modes only), stopped at session_shutdown; /monitors without UI is one multi-line message (NUT-240: with the TUI it is the explorer); README documents both", () => {
 	const glue = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
 	assert.match(glue, /const STATUS_KEY = "pi-monitor";/);
 	assert.match(glue, /setStatus\(STATUS_KEY, paintFooter\(line, \(tone, text\) => ctx\.ui\.theme\.fg\(tone, text\)\)\)/);
@@ -181,7 +181,7 @@ test("AC (h) glue + README: one status key, painted per segment with the theme, 
 	assert.match(glue, /pi\.on\("session_start", async \(_event, ctx\) => \{\s*footer\?\.stop\(\);\s*footer = undefined;/, "started at session start");
 	assert.match(glue, /if \(!ctx\.hasUI\) return;[^\n]*\n[\s\S]*?footer = new FooterController\(/, "the controller is created only where there is a footer (the registry reconcile of #8 runs before that guard, in every mode)");
 	assert.match(glue, /pi\.on\("session_shutdown", async \(\) => \{\s*footer\?\.stop\(\);\s*footer = undefined;\s*widget\?\.stop\(\);\s*widget = undefined;\s*runtime\.shutdown\(\);/);
-	assert.match(glue, /ctx\.ui\.notify\(id \? runtime\.detail\(id\)\.text : text, "info"\)/);
+	assert.match(glue, /if \(!ctx\.hasUI \|\| ctx\.mode !== "tui"\) \{\s*const lines = runtime\.lines\(\);\s*ctx\.ui\.notify\(id \? runtime\.detail\(id\)\.text : lines\.length > 0 \? lines\.join\("\\n"\) : NO_MONITORS_TEXT, "info"\);/, "without the TUI: today's one message, unchanged (NUT-240)");
 	assert.ok(!/for \(const line of lines\) ctx\.ui\.notify/.test(glue), "one message: consecutive notifies collapse into the last line (pi's showStatus)");
 
 	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
