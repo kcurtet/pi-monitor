@@ -114,7 +114,7 @@ export function widgetLine(jobs: readonly WidgetJob[], now: number, width: numbe
 	return { lines, running: jobs.filter((job) => job.state !== "ended").length };
 }
 
-/** A line that would still exceed the width (an id or a state longer than the width leaves no room even for a one-character description): cut as a last resort. */
-function cutTo(line: string, width: number): string {
+/** A line that would still exceed the width (an id or a state longer than the width leaves no room even for a one-character description): cut as a last resort. The `/monitors` explorer cuts its lines with it too (`./monitors-screen.ts`). */
+export function cutTo(line: string, width: number): string {
 	return Array.from(line).length > width ? cut(line, width) : line;
 }
