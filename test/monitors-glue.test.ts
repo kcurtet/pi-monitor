@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { abbreviateHome } from "../src/paths.ts";
 
 /**
  * The `/monitors` explorer's glue (NUT-240) in a fake ctx: the component is
@@ -226,7 +227,7 @@ test("enter on the detail refreshes its tails (read again, no live follow)", { t
 	await session.monitors("mon-1");
 	const { component } = session.shown[0];
 	const visible = () => component.render(80).slice(0, -1);
-	const cwdLine = `cwd ${process.cwd()}`; // the job's cwd: the test runner's, wherever the checkout is
+	const cwdLine = `cwd ${abbreviateHome(process.cwd())}`; // the job's cwd: the test runner's, shown as the detail shows it
 	assert.deepEqual(visible(), ["mon-1 · slow · running 0s", cwdLine, "", "stdout", "one"]);
 	await new Promise((r) => setTimeout(r, 900));
 	assert.equal(visible().at(-1), "one", "no live follow: the tail is the one read at the opening");
