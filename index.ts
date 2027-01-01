@@ -108,11 +108,12 @@ async function showExplorer(ctx: ExtensionCommandContext, screen: MonitorsScreen
 				handleInput(data: string) {
 					const key = explorerKey(data, keybindings);
 					if (key === undefined) return;
-					if (screen.screen === "list" && key === "confirm") {
-						const selected = screen.selected;
-						const detail = selected ? detailOf(selected.id) : undefined;
-						if (!selected || !detail) return;
-						screen.open(selected.id, detail); // read now: no live follow
+					if (key === "confirm") {
+						// Enter opens the job under the cursor, or re-reads the tails of the detail shown (no live follow).
+						const id = screen.screen === "list" ? screen.selected?.id : screen.detailId;
+						const detail = id ? detailOf(id) : undefined;
+						if (id === undefined || !detail) return;
+						screen.open(id, detail, screen.screen === "detail");
 					} else if (screen.press(key) === "closed") {
 						done(undefined);
 						return;

@@ -167,6 +167,28 @@ test("no UI (print / JSON) → today's text, unchanged, and no component", { tim
 	assert.match(session.notifications[0].text, /^- mon-1 \[bash\] clock — .* · \d+ events · /);
 });
 
+test("enter on the detail refreshes its tails (read again, no live follow)", { timeout: 20_000 }, async () => {
+	const factory = await load();
+	const session = fakeSession();
+	factory(session.api);
+	const started = await session.call("monitor", { command: "echo one; sleep 0.5; echo two; sleep 30", description: "slow" });
+	pgids.push(started.details.pgid);
+	await new Promise((r) => setTimeout(r, 250)); // `one` on disk
+	session.rows.value = 6; // scrolls: 5 content rows for 4 fixed lines + the tail
+	await session.monitors("mon-1");
+	const { component } = session.shown[0];
+	const visible = () => component.render(80).slice(0, -1);
+	assert.deepEqual(visible(), ["mon-1 · slow · running 0s", "cwd ~/.local/share/herdr/worktrees/pi-monitor/nut-240", "", "stdout", "one"]);
+	await new Promise((r) => setTimeout(r, 900));
+	assert.equal(visible().at(-1), "one", "no live follow: the tail is the one read at the opening");
+	component.handleInput(KEYS.enter);
+	assert.deepEqual(visible(), ["mon-1 · slow · running 0s", "cwd ~/.local/share/herdr/worktrees/pi-monitor/nut-240", "", "stdout", "one"], "refreshed: the content is 6 lines now, still from the top");
+	component.handleInput(KEYS.pageDown);
+	assert.equal(visible()[0], "cwd ~/.local/share/herdr/worktrees/pi-monitor/nut-240", "scrolled by a line");
+	component.handleInput(KEYS.enter);
+	assert.deepEqual(visible(), ["cwd ~/.local/share/herdr/worktrees/pi-monitor/nut-240", "", "stdout", "one", "two"], "the tails re-read; the scroll kept where it was");
+});
+
 test("the detail scrolls when it does not fit: down a line, page down a page, backspace back", { timeout: 20_000 }, async () => {
 	const factory = await load();
 	const session = fakeSession();

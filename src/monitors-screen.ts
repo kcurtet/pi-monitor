@@ -162,13 +162,18 @@ export class MonitorsScreen {
 		return undefined;
 	}
 
-	/** The detail screen's content for `id`, read now (no live follow: the glue calls it again on a refresh). */
-	open(id: string, detail: ExplorerDetail): void {
+	/** The detail screen's content for `id`, read now (no live follow: `open` again refreshes it, keeping the scroll with `keepTop`). */
+	open(id: string, detail: ExplorerDetail, keepTop = false): void {
 		const job = this.jobs.find((entry) => entry.id === id);
 		if (!job) return;
 		this.detail = { job, content: detailContent(job, detail, this.now) };
 		this.screen = "detail";
-		this.top = 0;
+		if (!keepTop) this.top = 0;
+	}
+
+	/** The job the detail screen shows, undefined on the list. */
+	get detailId(): string | undefined {
+		return this.screen === "detail" ? this.detail?.job.id : undefined;
 	}
 
 	/** The job under the cursor (what the glue opens the detail of). */
