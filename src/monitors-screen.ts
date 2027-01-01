@@ -12,7 +12,7 @@
  */
 
 import { formatElapsed, shortDescription } from "./footer.ts";
-import { cutTo, WIDGET_DESCRIPTION_CHARS, type WidgetJob } from "./widget.ts";
+import { cutTo, endedSegment, liveFirst, stateSegment, WIDGET_DESCRIPTION_CHARS, type WidgetJob } from "./widget.ts";
 
 /** A job as the explorer lists it: the widget's view plus the blocked question (`MonitorRuntime.explorerJobs()`). */
 export interface ExplorerJob extends WidgetJob {
@@ -42,7 +42,6 @@ export interface ExplorerDetail {
 const SEPARATOR = " · ";
 const LIST_FOOTER = "↑↓ move · enter open · esc close";
 const DETAIL_FOOTER = "↑↓ pgup/pgdn scroll · esc back";
-const STATE_ORDER: Record<WidgetJob["state"], number> = { blocked: 0, stalled: 1, running: 2, quiet: 3, ended: 4 };
 
 /**
  * One list line in the widget's shape, the state segment replaced by what
@@ -55,7 +54,7 @@ export function explorerLine(job: ExplorerJob, now: number, width: number): stri
 	if (job.state === "ended") {
 		const mark = job.outcome === "exit 0" ? "✓" : "✗";
 		const head = `${mark} ${job.id} `;
-		const state = `${job.outcome ?? "exit unknown"}${SEPARATOR}${formatDuration(job, now)}`;
+		const state = endedSegment(job, now);
 		return `${head}${shortDescription(job.description, descriptionRoom(head, state, width))}${SEPARATOR}${state}`;
 	}
 	const head = `● ${job.id} `;
@@ -68,17 +67,12 @@ function stateText(job: ExplorerJob, now: number): string {
 	if (job.state === "blocked") return job.question || "(no question)";
 	if (job.state === "stalled") return "stalled";
 	if (job.state === "quiet") return "quiet";
-	return formatDuration(job, now);
+	return formatElapsed(now - job.startedAt);
 }
 
-/** The header's state: `running 1m 20s`, `blocked 1m 20s`, `stalled …`, `quiet …`, or `ended exit 0 · ran 12s`. */
+/** The header's state, the widget's segment: `running 1m 20s`, `blocked 1m 20s`, `stalled …`, `quiet …`, or `ended exit 0 · ran 12s`. */
 function headerState(job: WidgetJob, now: number): string {
-	if (job.state === "ended") return `ended ${job.outcome ?? "exit unknown"}${SEPARATOR}ran ${formatDuration(job, now)}`;
-	return `${job.state} ${formatDuration(job, now)}`;
-}
-
-function formatDuration(job: WidgetJob, now: number): string {
-	return formatElapsed((job.endedAt ?? now) - job.startedAt);
+	return stateSegment(job, now);
 }
 
 function descriptionRoom(head: string, state: string, width: number): number {
@@ -119,9 +113,7 @@ export class MonitorsScreen {
 
 	constructor(jobs: readonly ExplorerJob[], now: number) {
 		this.now = now;
-		const live = jobs.filter((job) => job.state !== "ended").sort((a, b) => STATE_ORDER[a.state] - STATE_ORDER[b.state] || a.startedAt - b.startedAt);
-		const ended = jobs.filter((job) => job.state === "ended").sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0));
-		this.jobs = [...live, ...ended].slice(0, MONITORS_LIST_CAP);
+		this.jobs = liveFirst(jobs).slice(0, MONITORS_LIST_CAP);
 	}
 
 	/** What the glue draws: the screen's lines, cut to `width`, at most `rows` of them with the footer line last. */
