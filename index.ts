@@ -116,7 +116,8 @@ async function showExplorer(ctx: ExtensionCommandContext, screen: MonitorsScreen
 						const id = screen.screen === "list" ? screen.selected?.id : screen.detailId;
 						const detail = id ? detailOf(id) : undefined;
 						if (id === undefined || !detail) return;
-						screen.open(id, detail, screen.screen === "detail");
+						if (screen.screen === "detail") screen.refresh(detail);
+						else screen.open(id, detail);
 					} else if (screen.press(key) === "closed") {
 						done(undefined);
 						return;

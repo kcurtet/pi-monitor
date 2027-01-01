@@ -103,5 +103,21 @@ test("keys: esc or q on the list closes; backspace on the detail goes back; noth
 	assert.equal(one.press("confirm"), undefined, "enter does nothing here: open() is the one way into the detail (the glue reads the tails)");
 	one.open("mon-1", { cwd: "/d", description: "job", stdout: [], stderr: [] });
 	assert.equal(one.press("backspace"), "back");
+	one.press("quit");
+});
+
+test("detail: open() reads the tails and starts at the top; refresh() reads them again and keeps the scroll; refresh on the list does nothing", () => {
+	const screen = new MonitorsScreen([job("mon-1")], NOW);
+	const tails = (n: number) => ({ cwd: "/d", description: "job", stdout: Array.from({ length: n }, (_, i) => `line ${i + 1}`), stderr: [] });
+	screen.refresh(tails(30));
+	assert.equal(screen.screen, "list");
+	screen.open("mon-1", tails(30));
+	screen.press("down");
+	assert.equal(screen.render(80, 8).lines[0], "cwd /d");
+	screen.refresh(tails(40));
+	assert.equal(screen.render(80, 8).lines[0], "cwd /d", "the scroll stays");
+	screen.press("cancel");
+	screen.open("mon-1", tails(40));
+	assert.equal(screen.render(80, 8).lines[0], "mon-1 · job mon-1 · running 1m 20s", "a fresh open starts at the top");
 	assert.equal(one.press("quit"), "closed");
 });

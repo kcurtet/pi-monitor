@@ -152,13 +152,23 @@ export class MonitorsScreen {
 		return undefined;
 	}
 
-	/** The detail screen's content for `id`, read now (no live follow: `open` again refreshes it, keeping the scroll with `keepTop`). */
-	open(id: string, detail: ExplorerDetail, keepTop = false): void {
+	/** Opens the detail screen of `id` with its tails read now, from the first line (no live follow: `refresh` reads them again). */
+	open(id: string, detail: ExplorerDetail): void {
+		this.show(id, detail);
+		this.top = 0;
+	}
+
+	/** Reads the tails of the detail shown again, keeping the scroll where it is; nothing on the list or for another job. */
+	refresh(detail: ExplorerDetail): void {
+		if (this.screen !== "detail" || this.detail === undefined) return;
+		this.show(this.detail.job.id, detail);
+	}
+
+	private show(id: string, detail: ExplorerDetail): void {
 		const job = this.jobs.find((entry) => entry.id === id);
 		if (!job) return;
 		this.detail = { job, content: detailContent(job, detail, this.now) };
 		this.screen = "detail";
-		if (!keepTop) this.top = 0;
 	}
 
 	/** The job the detail screen shows, undefined on the list. */
