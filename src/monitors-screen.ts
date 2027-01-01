@@ -12,7 +12,7 @@
  */
 
 import { formatElapsed, shortDescription } from "./footer.ts";
-import { cutTo, endedSegment, liveFirst, stateSegment, WIDGET_DESCRIPTION_CHARS, type WidgetJob } from "./widget.ts";
+import { cutTo, jobDuration, jobOutcome, liveFirst, SEPARATOR, stateSegment, WIDGET_DESCRIPTION_CHARS, type WidgetJob } from "./widget.ts";
 
 /** A job as the explorer lists it: the widget's view plus the blocked question (`MonitorRuntime.explorerJobs()`). */
 export interface ExplorerJob extends WidgetJob {
@@ -39,7 +39,6 @@ export interface ExplorerDetail {
 	stderr: string[];
 }
 
-const SEPARATOR = " · ";
 const LIST_FOOTER = "↑↓ move · enter open · esc close";
 const DETAIL_FOOTER = "↑↓ pgup/pgdn scroll · esc back";
 
@@ -54,7 +53,7 @@ export function explorerLine(job: ExplorerJob, now: number, width: number): stri
 	if (job.state === "ended") {
 		const mark = job.outcome === "exit 0" ? "✓" : "✗";
 		const head = `${mark} ${job.id} `;
-		const state = endedSegment(job, now);
+		const state = `${jobOutcome(job)}${SEPARATOR}${jobDuration(job, now)}`;
 		return `${head}${shortDescription(job.description, descriptionRoom(head, state, width))}${SEPARATOR}${state}`;
 	}
 	const head = `● ${job.id} `;

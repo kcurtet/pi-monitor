@@ -52,7 +52,8 @@ export function widgetWidth(columns: number | undefined): number {
 	return (columns ?? 80) - WIDGET_PADDING;
 }
 
-const SEPARATOR = " · ";
+/** The separator between a line's segments (the explorer's lines use it too). */
+export const SEPARATOR = " · ";
 
 /** The states, strongest first on a list (the `/monitors` explorer orders by it too). */
 export const STATE_ORDER: Record<WidgetState, number> = { blocked: 0, stalled: 1, running: 2, quiet: 3, ended: 4 };
@@ -73,14 +74,19 @@ function cut(text: string, max: number): string {
 	return max < 1 ? "" : shortDescription(text, max);
 }
 
-/** How an ended job ended and how long it ran: `exit 0 · ran 12s` (the widget prefixes it with `ended`, the explorer's list with its mark). */
-export function endedSegment(job: WidgetJob, now: number): string {
-	return `${job.outcome ?? "exit unknown"}${SEPARATOR}ran ${formatElapsed((job.endedAt ?? now) - job.startedAt)}`;
+/** How an ended job ended: `exit 0`, `killed(ttl)`, `signal TERM` (the outcome the runtime recorded, `exit unknown` when none). */
+export function jobOutcome(job: WidgetJob): string {
+	return job.outcome ?? "exit unknown";
+}
+
+/** How long a job ran: from its start to its end (`12s`). */
+export function jobDuration(job: WidgetJob, now: number): string {
+	return formatElapsed((job.endedAt ?? now) - job.startedAt);
 }
 
 /** The state and the age: `running 1m 05s`; for an ended job `ended exit 0 · ran 12s`. */
 export function stateSegment(job: WidgetJob, now: number): string {
-	if (job.state === "ended") return `ended ${endedSegment(job, now)}`;
+	if (job.state === "ended") return `ended ${jobOutcome(job)}${SEPARATOR}ran ${jobDuration(job, now)}`;
 	return `${job.state} ${formatElapsed(now - job.startedAt)}`;
 }
 

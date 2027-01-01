@@ -29,7 +29,7 @@ test("list: an ended job reads `✓ id description · exit 0 · duration`, `✗`
 		job("mon-4", { state: "stalled" }),
 	];
 	const lines = new MonitorsScreen(jobs, NOW).render(120, 20).lines;
-	assert.deepEqual(lines, ["> ● mon-4 job mon-4 · stalled", "  ✗ mon-2 job mon-2 · exit 1 · ran 40s", "  ✗ mon-3 job mon-3 · killed(ttl) · ran 30s", "  ✓ mon-1 job mon-1 · exit 0 · ran 15s", "↑↓ move · enter open · esc close"]);
+	assert.deepEqual(lines, ["> ● mon-4 job mon-4 · stalled", "  ✗ mon-2 job mon-2 · exit 1 · 40s", "  ✗ mon-3 job mon-3 · killed(ttl) · 30s", "  ✓ mon-1 job mon-1 · exit 0 · 15s", "↑↓ move · enter open · esc close"]);
 });
 
 test("list: at most 20 job lines, the cursor line first (`>`), the description cut with an ellipsis to the width", () => {
