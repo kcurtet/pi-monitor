@@ -399,6 +399,7 @@ export class MonitorRuntime {
 	 * question. WebSocket watches have no job and no line.
 	 */
 	explorerJobs(): ExplorerJob[] {
+		this.refresh(); // the registry as it is on disk: a job another session started is listed (as `lines()` and `list()` do)
 		this.checkLiveness();
 		return this.jobs.list().map((job) => ({
 			id: job.id,

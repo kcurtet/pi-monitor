@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { after } from "node:test";
 
-import { harness, jobState, sleep, teardown, waitFor, type Harness } from "./helpers.ts";
+import { harness, jobState, sleep, teardown, waitGone, waitFor, type Harness } from "./helpers.ts";
 import { renderWidget } from "../src/widget.ts";
 
 /**
@@ -99,4 +99,15 @@ test("the notice budget: lines the overflow cap dropped are the job's dropped co
 	const last = renderWidget(h.rt.widgetJobs(), Date.now(), 80).at(-1)!;
 	assert.match(last, new RegExp(`^\\+${dropped} dropped \\(overflow\\)$`));
 	await sleep(50);
+});
+
+test("the explorer reloads the registry first (NUT-240): a job another runtime started on the same jobs.json is in explorerJobs()", { timeout: 20_000 }, async () => {
+	const a = harness();
+	const b = harness({ logDirectory: a.dir }); // the same registry file, seen from another runtime
+	assert.deepEqual(b.rt.explorerJobs().map((job) => job.id), [], "nothing yet");
+	a.start("echo hi; sleep 30", { description: "theirs" });
+	await waitFor(() => a.rt.widgetJobs().length === 1, "the job recorded");
+	assert.deepEqual(b.rt.explorerJobs().map((job) => [job.id, job.description]), [["mon-1", "theirs"]], "the other runtime's job, without a tool call in between");
+	a.rt.stop({ taskId: "all" });
+	await waitGone(a);
 });
