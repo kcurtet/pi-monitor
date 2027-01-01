@@ -73,6 +73,23 @@ test("ended: a clean exit, a failed exit and a stop each read ended with their o
 	assert.ok(widgetJob(h, "mon-3")!.endedAt !== undefined);
 });
 
+test("the /monitors explorer (NUT-240): every job of the registry as an explorer job — a blocked one carries its question — and its detail lines (cwd, the two tails)", { timeout: 20_000 }, async () => {
+	const h = harness();
+	h.start("echo out; echo err >&2; sleep 0.3; echo '::monitor-blocked:: Deploy? [y/n]'; sleep 30", { description: "deploy" });
+	await waitFor(() => h.rt.explorerJobs()[0]?.question !== undefined, "the blocked question");
+	const [job] = h.rt.explorerJobs();
+	assert.equal(job.id, "mon-1");
+	assert.equal(job.description, "deploy");
+	assert.equal(job.state, "blocked");
+	assert.equal(job.question, "Deploy? [y/n]");
+	const detail = h.rt.detailLines("mon-1")!;
+	assert.equal(detail.description, "deploy");
+	assert.equal(detail.cwd, process.cwd().replace(process.env.HOME!, "~"), "abbreviated as the listings do");
+	assert.deepEqual(detail.stdout, ["out", "::monitor-blocked:: Deploy? [y/n]"], "the log as it is, marker included");
+	assert.deepEqual(detail.stderr, ["err"]);
+	assert.equal(h.rt.detailLines("mon-9"), undefined, "an unknown id has no detail");
+});
+
 test("the notice budget: lines the overflow cap dropped are the job's dropped count, one counter in the widget", { timeout: 20_000 }, async () => {
 	const h = harness();
 	h.start("seq 1 600; sleep 30", { description: "chatty" }); // well over the 200-line cap within one flush

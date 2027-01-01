@@ -23,11 +23,11 @@
 import { observeJob, type BashJob, type JobStream } from "./bash-job.ts";
 import { groupAlive } from "./job.ts";
 import { createBashWatch, STDERR_TAG, watchBashJob, type BashWatch } from "./bash-watch.ts";
-import { feedLine, notBlocked } from "./blocked.ts";
+import { feedLine, notBlocked, questionText } from "./blocked.ts";
 import { formatFooter, type FooterJob, type FooterSource } from "./footer.ts";
 import { JobRegistry, UNKNOWN_EXIT, watchEndReason, type JobExit, type JobKillReason, type JobOwner, type JobRecord, type JobState } from "./jobs.ts";
 import { formatDetachedJobs, formatJobEnded, lastLines, tailLines } from "./notice.ts";
-import { cwdSuffix, logDirectory, type LogPaths } from "./paths.ts";
+import { abbreviateHome, cwdSuffix, logDirectory, type LogPaths } from "./paths.ts";
 import { DEFAULT_TTL_MS, InvalidNotifyOn, isEventLine, notifyOnText, resolveTtlMs, resolveWatchPolicy, type PolicyDefaults, type PolicyRefusal, type RefusalResult, type TtlParams, type WatchPolicy, type WatchPolicyParams } from "./policy.ts";
 import { detachedWatch, emptyRegistry, isPastTtl, merge, prunable, replayBlocked, replayLines, type RegistryFile } from "./registry-file.ts";
 import { createRegistryStore, type RegistryStore } from "./registry-store.ts";
@@ -35,6 +35,7 @@ import { formatJobState, formatJobMonitorsLine, formatJobTail, formatMonitorList
 import { formatAttachResult, formatInvalidNotifyOn, formatStarted, formatStopped, MONITOR_LIST_NOTE } from "./results.ts";
 import { readLastLines } from "./tail.ts";
 import { createTaskIdAssigner } from "./task-id.ts";
+import type { ExplorerDetail, ExplorerJob } from "./monitors-screen.ts";
 import type { WidgetJob, WidgetState } from "./widget.ts";
 import { WatchCore, type WatchCoreOptions } from "./watch-core.ts";
 
@@ -383,8 +384,42 @@ export class MonitorRuntime {
 			if (watch && !watch.bash) return { text: `${taskId} (${watch.core.description}) is a WebSocket watch: it has no job and no log.`, details: { taskId, found: false } };
 			return { text: `No job with taskId ${taskId}. /monitors lists the jobs of the registry.`, details: { taskId, found: false } };
 		}
-		const tails = { stdout: tailLines(readLastLines(job.logs.stdout)), stderr: tailLines(readLastLines(job.logs.stderr)) };
-		return { text: formatJobTail(job, tails, this.now), details: { taskId, found: true } };
+		return { text: formatJobTail(job, this.readTails(job), this.now), details: { taskId, found: true } };
+	}
+
+	/** The job's last `MONITORS_TAIL_LINES` per log. */
+	private readTails(job: JobRecord): { stdout: string[]; stderr: string[] } {
+		return { stdout: tailLines(readLastLines(job.logs.stdout)), stderr: tailLines(readLastLines(job.logs.stderr)) };
+	}
+
+	/**
+	 * What the `/monitors` explorer shows (`./monitors-screen.ts`): **every**
+	 * job of the registry — the user's list, other sessions' and directories'
+	 * included, no owner on the line — as the widget's view plus the blocked
+	 * question. WebSocket watches have no job and no line.
+	 */
+	explorerJobs(): ExplorerJob[] {
+		this.checkLiveness();
+		return this.jobs.list().map((job) => ({
+			id: job.id,
+			description: job.description,
+			state: widgetState({ state: job.state, blocked: job.blocked.blocked, stalled: this.isStalled(job) }, this.watches.get(job.id) !== undefined),
+			startedAt: job.startedAt,
+			endedAt: job.endedAt,
+			lastLine: this.lastLines.get(job.id),
+			outcome: job.state === "running" ? undefined : jobOutcome(job.state, job.exit, job.killReason),
+			dropped: 0,
+			question: job.blocked.blocked ? questionText(job.blocked.question) : undefined,
+		}));
+	}
+
+	/** The explorer's detail of a job: its description, where it runs and the two tails; undefined for an unknown id. */
+	detailLines(taskId: string): ExplorerDetail | undefined {
+		this.refresh();
+		this.checkLiveness();
+		const job = this.jobs.get(taskId);
+		if (!job) return undefined;
+		return { description: job.description, cwd: abbreviateHome(job.cwd ?? "unknown"), ...this.readTails(job) };
 	}
 
 	/** Events a job's watches delivered so far: the ended ones' (kept) plus the attached one's. */
