@@ -42,11 +42,13 @@
  * factory, per call, and shut down with its session (issue #13).
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionCommandContext, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 import { formatFooter, paintFooter } from "./src/footer.ts";
 import { FooterController } from "./src/footer-controller.ts";
+import { MonitorsScreen, type ScreenKey } from "./src/monitors-screen.ts";
 import { renderNotice } from "./src/notice.ts";
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS } from "./src/policy.ts";
 import { NO_MONITORS_TEXT } from "./src/registry.ts";
@@ -58,6 +60,71 @@ import { widgetLine, widgetWidth, WIDGET_KEY, type WidgetLine } from "./src/widg
 
 /** The one key the footer status line is set under (every extension shares the footer's status line). */
 const STATUS_KEY = "pi-monitor";
+
+/** Rows the explorer's content gets under pi's own chrome (header, footer, editor) in a terminal of `rows`. */
+function explorerRows(rows: number): number {
+	return Math.max(6, rows - 8);
+}
+
+/** What a raw key is to the explorer: pi's keybindings for the arrows, enter, escape and the pages; `matchesKey` for the two without an action (backspace, `q`). */
+function explorerKey(data: string, keybindings: { matches(data: string, action: string): boolean }): ScreenKey | undefined {
+	if (keybindings.matches(data, "tui.select.up")) return "up";
+	if (keybindings.matches(data, "tui.select.down")) return "down";
+	if (keybindings.matches(data, "tui.select.pageUp")) return "pageUp";
+	if (keybindings.matches(data, "tui.select.pageDown")) return "pageDown";
+	if (keybindings.matches(data, "tui.select.confirm")) return "confirm";
+	if (keybindings.matches(data, "tui.select.cancel")) return "cancel";
+	if (matchesKey(data, "backspace")) return "backspace";
+	if (matchesKey(data, "q")) return "quit";
+	return undefined;
+}
+
+/** The footer line of either screen, painted dim. */
+const isFooterLine = (line: string) => / · esc (close|back)$/.test(line);
+
+/**
+ * The `/monitors` explorer (NUT-240, `./src/monitors-screen.ts`): one custom
+ * component with a list and a detail screen, created per call, reported
+ * blocked while open, finished through `done()` only (docs/tui.md). It takes
+ * the editor area, so its lines are cut to the width and its rows to what the
+ * terminal leaves (`explorerRows`). The tails are read when the detail opens.
+ */
+async function showExplorer(ctx: ExtensionCommandContext, screen: MonitorsScreen, detailOf: (taskId: string) => Parameters<MonitorsScreen["open"]>[1] | undefined): Promise<void> {
+	await ctx.ui.custom<undefined>(
+		(tui, theme, keybindings, done) => {
+			let cached: { width: number; rows: number; lines: string[] } | undefined;
+			const invalidate = () => {
+				cached = undefined;
+			};
+			return {
+				render(width: number) {
+					const rows = explorerRows(tui.terminal.rows);
+					if (cached && cached.width === width && cached.rows === rows) return cached.lines;
+					const paint = (line: string) => truncateToWidth(isFooterLine(line) ? theme.fg("dim", line) : line, width);
+					cached = { width, rows, lines: screen.render(width, rows).lines.map(paint) };
+					return cached.lines;
+				},
+				handleInput(data: string) {
+					const key = explorerKey(data, keybindings);
+					if (key === undefined) return;
+					if (screen.screen === "list" && key === "confirm") {
+						const selected = screen.selected;
+						const detail = selected ? detailOf(selected.id) : undefined;
+						if (!selected || !detail) return;
+						screen.open(selected.id, detail); // read now: no live follow
+					} else if (screen.press(key) === "closed") {
+						done(undefined);
+						return;
+					}
+					invalidate();
+					tui.requestRender();
+				},
+				invalidate,
+			};
+		},
+		{ blocked: { kind: "question", message: "monitors" } },
+	);
+}
 
 /** Format and deliver a notification to the agent of `pi` (triggers a turn when idle). */
 function notify(pi: ExtensionAPI, notice: Notice): void {
@@ -200,14 +267,36 @@ export default function monitorExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("monitors", {
-		description: "List jobs and watches; /monitors <id> shows a job's last 30 log lines",
+		description: "Explore the jobs: a list (↑↓ move, enter opens a job's last 30 log lines, esc closes); /monitors <id> opens one directly",
 		handler: async (args, ctx) => {
-			// One message, whatever the number of lines: back-to-back notifies replace each other in the TUI,
-			// so only the last line would be seen. A message is rendered as multi-line text.
 			const id = args.trim();
-			const lines = runtime.lines();
-			const text = lines.length > 0 ? lines.join("\n") : NO_MONITORS_TEXT;
-			ctx.ui.notify(id ? runtime.detail(id).text : text, "info");
+			// Print / JSON mode, or a session without the interactive TUI: today's text, unchanged. One message,
+			// whatever the number of lines: back-to-back notifies replace each other in the TUI, so only the last
+			// line would be seen. A message is rendered as multi-line text.
+			if (!ctx.hasUI || ctx.mode !== "tui") {
+				const lines = runtime.lines();
+				ctx.ui.notify(id ? runtime.detail(id).text : lines.length > 0 ? lines.join("\n") : NO_MONITORS_TEXT, "info");
+				return;
+			}
+			const detailOf = (taskId: string) => runtime.detailLines(taskId);
+			const jobs = runtime.explorerJobs();
+			if (id) {
+				// `/monitors <id>`: a known job opens its detail directly; an unknown id is one notification.
+				if (!jobs.some((job) => job.id === id)) {
+					ctx.ui.notify(runtime.detail(id).text, "info");
+					return;
+				}
+				const screen = new MonitorsScreen(jobs, Date.now());
+				const detail = detailOf(id);
+				if (detail) screen.open(id, detail);
+				await showExplorer(ctx, screen, detailOf);
+				return;
+			}
+			if (jobs.length === 0) {
+				ctx.ui.notify("No monitors.", "info");
+				return;
+			}
+			await showExplorer(ctx, new MonitorsScreen(jobs, Date.now()), detailOf);
 		},
 	});
 

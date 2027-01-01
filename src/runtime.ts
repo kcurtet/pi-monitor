@@ -106,7 +106,7 @@ export interface OpResult<T = Record<string, unknown>> {
 }
 
 /** The widget's state of a job: its blocked flag, the watch's stalled one, and whether a watch is attached at all. */
-function widgetState(job: FooterJob, watched: boolean): WidgetState {
+function widgetState(job: Pick<FooterJob, "state" | "blocked" | "stalled">, watched: boolean): WidgetState {
 	if (job.state !== "running") return "ended";
 	if (job.blocked) return "blocked";
 	if (job.stalled) return "stalled";
