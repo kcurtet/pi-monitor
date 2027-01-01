@@ -62,9 +62,14 @@ import { widgetLine, widgetWidth, WIDGET_KEY, type WidgetLine } from "./src/widg
 /** The one key the footer status line is set under (every extension shares the footer's status line). */
 const STATUS_KEY = "pi-monitor";
 
-/** Rows the explorer's content gets under pi's own chrome (header, footer, editor) in a terminal of `rows`. */
-function explorerRows(rows: number): number {
-	return Math.max(6, rows - 8);
+/**
+ * Rows the explorer's content gets in a terminal of `rows`: the inline
+ * component sits in the editor container under the widget's dock, and the two
+ * stack — the dock clips the child's bottom lines — so pi's own chrome
+ * (header, footer, editor; 8 rows) and the widget's lines come off first.
+ */
+function explorerRows(rows: number, widgetLines: number): number {
+	return Math.max(3, rows - 8 - widgetLines);
 }
 
 /** What a raw key is to the explorer: pi's keybindings for the arrows, enter, escape and the pages; `matchesKey` for the two without an action (backspace, `q`). */
@@ -90,7 +95,7 @@ const isFooterLine = (line: string) => / · esc (close|back)$/.test(line);
  * the editor area, so its lines are cut to the width and its rows to what the
  * terminal leaves (`explorerRows`). The tails are read when the detail opens.
  */
-async function showExplorer(ctx: ExtensionCommandContext, screen: MonitorsScreen, detailOf: (taskId: string) => Parameters<MonitorsScreen["open"]>[1] | undefined): Promise<void> {
+async function showExplorer(ctx: ExtensionCommandContext, screen: MonitorsScreen, detailOf: (taskId: string) => Parameters<MonitorsScreen["open"]>[1] | undefined, widgetLines: () => number): Promise<void> {
 	await ctx.ui.custom<undefined>(
 		(tui, theme, keybindings, done) => {
 			let cached: { width: number; rows: number; lines: string[] } | undefined;
@@ -99,7 +104,7 @@ async function showExplorer(ctx: ExtensionCommandContext, screen: MonitorsScreen
 			};
 			return {
 				render(width: number) {
-					const rows = explorerRows(tui.terminal.rows);
+					const rows = explorerRows(tui.terminal.rows, widgetLines());
 					if (cached && cached.width === width && cached.rows === rows) return cached.lines;
 					const paint = (line: string) => truncateToWidth(isFooterLine(line) ? theme.fg("dim", line) : line, width);
 					cached = { width, rows, lines: screen.render(width, rows).lines.map(paint) };
@@ -214,6 +219,8 @@ export default function monitorExtension(pi: ExtensionAPI) {
 	let widget: FooterController<WidgetLine> | undefined;
 	/** The pi session this AgentSession is (`ctx.sessionManager.getSessionId()`, read at every `session_start`): the owner of every job started here. Undefined until then. */
 	let sessionId: string | undefined;
+	/** Lines the widget shows right now (0 when none): the explorer's rows are the terminal's less these (they stack). */
+	let widgetRows = 0;
 	// Who starts a job here (NUT-186): the session — the key, the one whose next start is told about the job — and, as a label for
 	// the listings, the herdr pane it runs in (herdr's own variable; a pane id is reused after a herdr restart, so never a key).
 	const runtime = new MonitorRuntime({
@@ -291,14 +298,14 @@ export default function monitorExtension(pi: ExtensionAPI) {
 				const screen = new MonitorsScreen(jobs, Date.now());
 				const detail = detailOf(id);
 				if (detail) screen.open(id, detail);
-				await showExplorer(ctx, screen, detailOf);
+				await showExplorer(ctx, screen, detailOf, () => widgetRows);
 				return;
 			}
 			if (jobs.length === 0) {
 				ctx.ui.notify("No monitors.", "info");
 				return;
 			}
-			await showExplorer(ctx, new MonitorsScreen(jobs, Date.now()), detailOf);
+			await showExplorer(ctx, new MonitorsScreen(jobs, Date.now()), detailOf, () => widgetRows);
 		},
 	});
 
@@ -345,8 +352,14 @@ export default function monitorExtension(pi: ExtensionAPI) {
 			render: () => widgetLine(runtime.widgetJobs(), Date.now(), widgetWidth(process.stdout.columns)),
 			needsTimer: () => true,
 			sink: {
-				set: (line) => ctx.ui.setWidget(WIDGET_KEY, line.lines),
-				clear: () => ctx.ui.setWidget(WIDGET_KEY, undefined),
+				set: (line) => {
+					widgetRows = line.lines.length;
+					ctx.ui.setWidget(WIDGET_KEY, line.lines);
+				},
+				clear: () => {
+					widgetRows = 0;
+					ctx.ui.setWidget(WIDGET_KEY, undefined);
+				},
 			},
 		});
 		widget.start();

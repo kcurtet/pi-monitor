@@ -114,6 +114,8 @@ export class MonitorsScreen {
 	private readonly now: number;
 	private detail: { job: ExplorerJob; content: string[] } | undefined;
 	private top = 0;
+	/** The first job line of the list window, moved only as far as the cursor needs. */
+	private listTop = 0;
 
 	constructor(jobs: readonly ExplorerJob[], now: number) {
 		this.now = now;
@@ -124,7 +126,7 @@ export class MonitorsScreen {
 
 	/** What the glue draws: the screen's lines, cut to `width`, at most `rows` of them with the footer line last. */
 	render(width: number, rows: number): { lines: string[] } {
-		const body = this.screen === "list" ? this.listLines(width) : this.detailLines(width, rows);
+		const body = this.screen === "list" ? this.listLines(width, rows) : this.detailLines(width, rows);
 		return { lines: body.map((line) => cutTo(line, width)) };
 	}
 
@@ -142,10 +144,7 @@ export class MonitorsScreen {
 			if (this.jobs.length === 0) return undefined;
 			if (key === "up") this.index = (this.index - 1 + this.jobs.length) % this.jobs.length;
 			else if (key === "down") this.index = (this.index + 1) % this.jobs.length;
-			else if (key === "confirm") {
-				this.screen = "detail";
-				this.top = 0;
-			} else return undefined;
+			else return undefined;
 			return "changed";
 		}
 		const rows = this.contentRows;
@@ -193,9 +192,15 @@ export class MonitorsScreen {
 
 	private lastRows = 20;
 
-	private listLines(width: number): string[] {
+	/** The job lines with the cursor prefix, scrolled so the cursor is in the window (the window never leaves the footer out). */
+	private listLines(width: number, rows?: number): string[] {
 		if (this.jobs.length === 0) return ["No monitors.", LIST_FOOTER];
-		return [...this.jobs.map((job, i) => `${i === this.index ? "> " : "  "}${explorerLine(job, this.now, width - 2)}`), LIST_FOOTER];
+		const lines = this.jobs.map((job, i) => `${i === this.index ? "> " : "  "}${explorerLine(job, this.now, width - 2)}`);
+		if (rows === undefined) return [...lines, LIST_FOOTER];
+		const window = rows - 1;
+		if (this.index < this.listTop) this.listTop = this.index;
+		if (this.index >= this.listTop + window) this.listTop = this.index - window + 1;
+		return [...viewport(lines, this.listTop, window), LIST_FOOTER];
 	}
 
 	private detailLines(width: number, rows: number): string[] {

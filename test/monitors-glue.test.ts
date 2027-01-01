@@ -46,6 +46,7 @@ function fakeSession(hasUI = true) {
 	const tools = new Map<string, { execute: (...args: unknown[]) => Promise<{ content: unknown; details: unknown }> }>();
 	const notifications: { text: string; type: string | undefined }[] = [];
 	const shown: Shown[] = [];
+	const widgets: (string[] | undefined)[] = [];
 	const rows = { value: 24 };
 	const ctx = {
 		hasUI,
@@ -53,7 +54,9 @@ function fakeSession(hasUI = true) {
 		sessionManager: { getSessionId: () => "session-explorer" },
 		ui: {
 			setStatus() {},
-			setWidget() {},
+			setWidget(_key: string, lines: string[] | undefined) {
+				widgets.push(lines);
+			},
 			notify(text: string, type?: string) {
 				notifications.push({ text, type });
 			},
@@ -67,6 +70,7 @@ function fakeSession(hasUI = true) {
 		},
 	} as unknown as ExtensionContext;
 	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+	const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
 	const api = {
 		registerTool: (tool: { name: string; execute: (...args: unknown[]) => Promise<{ content: unknown; details: unknown }> }) => {
 			tools.set(tool.name, { execute: tool.execute });
@@ -74,7 +78,10 @@ function fakeSession(hasUI = true) {
 		registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) => {
 			commands.set(name, command);
 		},
-		on: () => () => {},
+		on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => {
+			handlers.set(event, [...(handlers.get(event) ?? []), handler]);
+			return () => {};
+		},
 		sendMessage() {},
 	} as unknown as ExtensionAPI;
 	return {
@@ -82,8 +89,13 @@ function fakeSession(hasUI = true) {
 		ctx,
 		shown,
 		notifications,
+		widgets,
 		rows,
 		monitors: (args = "") => commands.get("monitors")!.handler(args, ctx),
+		/** pi's `session_start`: starts the footer and the widget as in a live session. */
+		start: () => {
+			for (const handler of handlers.get("session_start") ?? []) handler({ type: "session_start", reason: "startup" }, ctx);
+		},
 		call: async (name: string, params: Record<string, unknown>) => {
 			const result = await tools.get(name)!.execute("call", params, undefined, undefined, ctx);
 			return { text: (result.content as { text: string }[]).map((part) => part.text).join("\n"), details: result.details as { taskId: string; pgid: number } };
@@ -167,6 +179,29 @@ test("no UI (print / JSON) → today's text, unchanged, and no component", { tim
 	assert.match(session.notifications[0].text, /^- mon-1 \[bash\] clock — .* · \d+ events · /);
 });
 
+test("a short terminal: the widget's lines above are taken from the explorer's rows, and the footer line stays visible (12 rows, 5 live jobs)", { timeout: 20_000 }, async () => {
+	const factory = await load();
+	const session = fakeSession();
+	factory(session.api);
+	session.start();
+	for (let i = 1; i <= 5; i++) {
+		const started = await session.call("monitor", { command: "sleep 30", description: `job ${i}`, persistent: true });
+		pgids.push(started.details.pgid);
+	}
+	await new Promise((r) => setTimeout(r, 300)); // the widget renders its five lines
+	assert.equal(session.widgets.at(-1)?.length, 5, "the widget shows one line per job");
+	session.rows.value = 16;
+	await session.monitors();
+	const { component } = session.shown[0];
+	const lines = () => component.render(80);
+	assert.equal(lines().length, 3, "16 rows − pi's 8 − the widget's 5 = 3: two job lines and the footer");
+	assert.match(lines()[0], /^> ● mon-\d job \d · /);
+	assert.equal(lines().at(-1), "↑↓ move · enter open · esc close", "the footer line is never clipped");
+	for (let i = 0; i < 4; i++) component.handleInput(KEYS.down);
+	assert.match(lines()[1], /^> ● mon-\d job 5 · /, "the cursor reached the last job inside the window");
+	assert.equal(lines().at(-1), "↑↓ move · enter open · esc close");
+});
+
 test("enter on the detail refreshes its tails (read again, no live follow)", { timeout: 20_000 }, async () => {
 	const factory = await load();
 	const session = fakeSession();
@@ -174,7 +209,7 @@ test("enter on the detail refreshes its tails (read again, no live follow)", { t
 	const started = await session.call("monitor", { command: "echo one; sleep 0.5; echo two; sleep 30", description: "slow" });
 	pgids.push(started.details.pgid);
 	await new Promise((r) => setTimeout(r, 250)); // `one` on disk
-	session.rows.value = 6; // scrolls: 5 content rows for 4 fixed lines + the tail
+	session.rows.value = 14; // 14 − 8 = 6 rows: the footer and 5 content rows — 4 fixed lines and one of the tail, so it scrolls
 	await session.monitors("mon-1");
 	const { component } = session.shown[0];
 	const visible = () => component.render(80).slice(0, -1);
